@@ -12,10 +12,12 @@ pub const net = struct {
     pub const kqueue_reactor = @import("net/kqueue_reactor.zig");
     pub const tcp_relay = @import("net/tcp_relay.zig");
     pub const socks5_service = @import("net/socks5_service.zig");
+    pub const udp_association = @import("net/udp_association.zig");
 };
 
 pub const protocol = struct {
     pub const socks5 = @import("protocol/socks5.zig");
+    pub const socks5_udp = @import("protocol/socks5_udp.zig");
 };
 
 pub const routing = struct {
@@ -46,6 +48,12 @@ pub const RelayConfig = net.tcp_relay.RelayConfig;
 pub const Socks5Service = net.socks5_service.Socks5Service;
 pub const Socks5Config = net.socks5_service.Socks5Config;
 pub const Socks5Adapter = net.socks5_service.Socks5Adapter;
+pub const UdpAssociation = net.udp_association.UdpAssociation;
+pub const AssociationState = net.udp_association.AssociationState;
+pub const CloseReason = net.udp_association.CloseReason;
+pub const ClientDatagramResult = net.udp_association.ClientDatagramResult;
+pub const AssociationInitError = net.udp_association.AssociationInitError;
+pub const ClientEndpoint = net.udp_association.ClientEndpoint;
 
 // Re-export SOCKS5 protocol abstractions
 pub const socks5 = protocol.socks5;
@@ -60,6 +68,15 @@ pub const ReplyCode = socks5.ReplyCode;
 pub const HandshakeState = socks5.HandshakeState;
 pub const HandshakeError = socks5.HandshakeError;
 pub const FeedResult = socks5.FeedResult;
+
+pub const socks5_udp = protocol.socks5_udp;
+pub const UdpPacket = socks5_udp.UdpPacket;
+pub const UdpParseResult = socks5_udp.UdpParseResult;
+pub const UdpCodecError = socks5_udp.UdpCodecError;
+pub const MIN_HEADER_LEN = socks5_udp.MIN_HEADER_LEN;
+pub const IPV4_HEADER_LEN = socks5_udp.IPV4_HEADER_LEN;
+pub const IPV6_HEADER_LEN = socks5_udp.IPV6_HEADER_LEN;
+pub const MAX_HEADER_LEN = socks5_udp.MAX_HEADER_LEN;
 
 // Re-export Routing abstractions
 pub const Router = routing.router.Router;
@@ -80,8 +97,10 @@ test {
     std.testing.refAllDecls(net.kqueue_reactor);
     std.testing.refAllDecls(net.tcp_relay);
     std.testing.refAllDecls(net.socks5_service);
+    std.testing.refAllDecls(net.udp_association);
     std.testing.refAllDecls(protocol);
     std.testing.refAllDecls(protocol.socks5);
+    std.testing.refAllDecls(protocol.socks5_udp);
     std.testing.refAllDecls(routing);
     std.testing.refAllDecls(routing.router);
 }

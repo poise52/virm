@@ -1855,3 +1855,48 @@ test "review: service init allocation failures release memory and kqueue" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, serviceOOM, .{listener});
     try std.testing.expectEqual(before, countOpenFds());
 }
+
+test "socks5_service: UDP ASSOCIATE returns command_not_supported without creating TCP target" {
+    const router = Router.initStatic(&[_]router_mod.Rule{}, .direct);
+    var harness = try LoopbackSocks5Harness.init(std.testing.allocator, router, .{});
+    defer harness.deinit();
+
+    const client_fd = try harness.connectClient();
+    defer darwin.closeSocket(client_fd);
+
+    try harness.stepLoop(3);
+
+    // 1. Send greeting
+    _ = try darwin.writeSocket(client_fd, &[_]u8{ 5, 1, 0 });
+    try harness.stepLoop(3);
+
+    var method_rep: [2]u8 = undefined;
+    try readExactBytes(client_fd, &method_rep);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 5, 0 }, &method_rep);
+
+    // 2. Send UDP ASSOCIATE request (cmd 0x03)
+    const req = [_]u8{
+        5,                                           3,                                    0, 1,
+        127,                                         0,                                    0, 1,
+        @intCast((harness.target_port >> 8) & 0xFF), @intCast(harness.target_port & 0xFF),
+    };
+    _ = try darwin.writeSocket(client_fd, &req);
+    try harness.stepLoop(5);
+
+    // 3. Target listener receives NO connection
+    const acc = try darwin.acceptNonBlocking(harness.target_listener);
+    try std.testing.expectEqual(darwin.AcceptResult.WouldBlock, acc);
+
+    // 4. Client receives command_not_supported (0x07)
+    var rep: [10]u8 = undefined;
+    try readExactBytes(client_fd, &rep);
+    try std.testing.expectEqual(@as(u8, 5), rep[0]);
+    try std.testing.expectEqual(@as(u8, 7), rep[1]); // command_not_supported (0x07)
+
+    // 5. Connection closes after error reply
+    try harness.stepLoop(5);
+    var eof_buf: [1]u8 = undefined;
+    const r = try darwin.readSocket(client_fd, &eof_buf);
+    try std.testing.expect(r == .Eof or r == .Reset);
+    try std.testing.expectEqual(@as(usize, 0), harness.service.active_sessions_count);
+}

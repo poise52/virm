@@ -243,7 +243,8 @@ pub fn expectedRequestLen(slice: []const u8) ?usize {
     if (slice.len < 1) return null;
     if (slice[0] != SOCKS5_VERSION) return 1;
     if (slice.len < 2) return null;
-    if (slice[1] != @intFromEnum(Command.connect)) return 2;
+    const cmd = slice[1];
+    if (cmd != @intFromEnum(Command.connect) and cmd != @intFromEnum(Command.udp_associate)) return 2;
     if (slice.len < 3) return null;
     if (slice[2] != 0x00) return 3;
     if (slice.len < 4) return null;
@@ -270,9 +271,13 @@ pub fn parseRequest(data: []const u8) RequestParseResult {
     }
     if (data.len < 2) return .{ .need_more = 1 };
     const raw_cmd = data[1];
-    if (raw_cmd != @intFromEnum(Command.connect)) {
-        return .{ .err = .{ .code = .unsupported_command, .reply_code = .command_not_supported, .consumed = 2 } };
-    }
+    const cmd: Command = switch (raw_cmd) {
+        @intFromEnum(Command.connect) => .connect,
+        @intFromEnum(Command.udp_associate) => .udp_associate,
+        else => {
+            return .{ .err = .{ .code = .unsupported_command, .reply_code = .command_not_supported, .consumed = 2 } };
+        },
+    };
     if (data.len < 3) return .{ .need_more = 1 };
     if (data[2] != 0x00) {
         return .{ .err = .{ .code = .malformed_reserved, .reply_code = .general_failure, .consumed = 3 } };
@@ -290,7 +295,7 @@ pub fn parseRequest(data: []const u8) RequestParseResult {
             return .{
                 .done = .{
                     .request = .{
-                        .command = .connect,
+                        .command = cmd,
                         .endpoint = TargetEndpoint.initIpv4(ip, port),
                     },
                     .consumed = required_len,
@@ -306,7 +311,7 @@ pub fn parseRequest(data: []const u8) RequestParseResult {
             return .{
                 .done = .{
                     .request = .{
-                        .command = .connect,
+                        .command = cmd,
                         .endpoint = TargetEndpoint.initIpv6(ip, port),
                     },
                     .consumed = required_len,
@@ -330,7 +335,7 @@ pub fn parseRequest(data: []const u8) RequestParseResult {
             return .{
                 .done = .{
                     .request = .{
-                        .command = .connect,
+                        .command = cmd,
                         .endpoint = .{
                             .address = .{ .domain = dn },
                             .port = port,
@@ -854,19 +859,13 @@ test "socks5 request parse domain valid endpoints (short, medium, max 255 bytes)
     try std.testing.expectEqual(@as(usize, 262), r_max.done.consumed);
 }
 
-test "socks5 request parse unsupported commands (BIND, UDP_ASSOCIATE, unknown)" {
+test "socks5 request parse unsupported commands (BIND, unknown)" {
     // BIND (0x02)
     const raw_bind = [_]u8{ 0x05, 0x02, 0x00, 0x01, 127, 0, 0, 1, 0, 80 };
     const r_bind = parseRequest(&raw_bind);
     try std.testing.expectEqual(HandshakeError.unsupported_command, r_bind.err.code);
     try std.testing.expectEqual(ReplyCode.command_not_supported, r_bind.err.reply_code);
     try std.testing.expectEqual(@as(usize, 2), r_bind.err.consumed);
-
-    // UDP ASSOCIATE (0x03)
-    const raw_udp = [_]u8{ 0x05, 0x03, 0x00, 0x01, 127, 0, 0, 1, 0, 80 };
-    const r_udp = parseRequest(&raw_udp);
-    try std.testing.expectEqual(HandshakeError.unsupported_command, r_udp.err.code);
-    try std.testing.expectEqual(ReplyCode.command_not_supported, r_udp.err.reply_code);
 
     // Unknown command (0x99)
     const raw_unk = [_]u8{ 0x05, 0x99, 0x00, 0x01, 127, 0, 0, 1, 0, 80 };
@@ -1473,4 +1472,133 @@ test "socks5 all three-chunk splits preserve max domain and maximum greeting bou
 test "socks5 all three-chunk IPv4 IPv6 splits preserve payload" {
     try testAllSplits(&[_]u8{ 5, 1, 0, 1, 127, 0, 0, 1, 1, 187 });
     try testAllSplits(&[_]u8{ 5, 1, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 187 });
+}
+
+test "socks5 parseRequest: UDP ASSOCIATE command 0x03 supported for IPv4, IPv6, and Domain" {
+    // 1. IPv4 UDP ASSOCIATE with non-zero port
+    const req_ipv4 = [_]u8{ 5, 3, 0, 1, 192, 168, 1, 100, 0x1F, 0x90 }; // port 8080
+    const res_ipv4 = parseRequest(&req_ipv4);
+    switch (res_ipv4) {
+        .done => |d| {
+            try std.testing.expectEqual(Command.udp_associate, d.request.command);
+            try std.testing.expectEqual(TargetEndpoint.initIpv4([_]u8{ 192, 168, 1, 100 }, 8080), d.request.endpoint);
+            try std.testing.expectEqual(@as(usize, 10), d.consumed);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 2. IPv4 UDP ASSOCIATE with port 0 (standard client in-addr any)
+    const req_zero = [_]u8{ 5, 3, 0, 1, 0, 0, 0, 0, 0, 0 };
+    const res_zero = parseRequest(&req_zero);
+    switch (res_zero) {
+        .done => |d| {
+            try std.testing.expectEqual(Command.udp_associate, d.request.command);
+            try std.testing.expectEqual(TargetEndpoint.initIpv4([_]u8{ 0, 0, 0, 0 }, 0), d.request.endpoint);
+            try std.testing.expectEqual(@as(usize, 10), d.consumed);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 3. Domain UDP ASSOCIATE
+    const req_domain = [_]u8{ 5, 3, 0, 3, 11, 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'c', 'o', 'm', 0x00, 0x50 };
+    const res_domain = parseRequest(&req_domain);
+    switch (res_domain) {
+        .done => |d| {
+            try std.testing.expectEqual(Command.udp_associate, d.request.command);
+            try std.testing.expectEqualStrings("example.com", d.request.endpoint.address.domain.slice());
+            try std.testing.expectEqual(@as(u16, 80), d.request.endpoint.port);
+            try std.testing.expectEqual(@as(usize, 18), d.consumed);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 4. IPv6 UDP ASSOCIATE
+    const req_ipv6 = [_]u8{
+        5,    3,    0, 4,
+        0,    0,    0, 0,
+        0,    0,    0, 0,
+        0,    0,    0, 0,
+        0,    0,    0, 1,
+        0x01, 0xBB,
+    };
+    const res_ipv6 = parseRequest(&req_ipv6);
+    switch (res_ipv6) {
+        .done => |d| {
+            try std.testing.expectEqual(Command.udp_associate, d.request.command);
+            try std.testing.expectEqual(@as(u16, 443), d.request.endpoint.port);
+            try std.testing.expectEqual(@as(usize, 22), d.consumed);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "socks5 parseRequest: BIND 0x02 and unknown commands return unsupported_command" {
+    // BIND command (0x02)
+    const req_bind = [_]u8{ 5, 2, 0, 1, 127, 0, 0, 1, 0x00, 0x50 };
+    const res_bind = parseRequest(&req_bind);
+    switch (res_bind) {
+        .err => |e| {
+            try std.testing.expectEqual(HandshakeError.unsupported_command, e.code);
+            try std.testing.expectEqual(ReplyCode.command_not_supported, e.reply_code);
+            try std.testing.expectEqual(@as(usize, 2), e.consumed);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Unknown command (0x00)
+    const req_unk = [_]u8{ 5, 0, 0, 1, 127, 0, 0, 1, 0x00, 0x50 };
+    const res_unk = parseRequest(&req_unk);
+    switch (res_unk) {
+        .err => |e| {
+            try std.testing.expectEqual(HandshakeError.unsupported_command, e.code);
+            try std.testing.expectEqual(ReplyCode.command_not_supported, e.reply_code);
+            try std.testing.expectEqual(@as(usize, 2), e.consumed);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "socks5 handshake FSM: UDP ASSOCIATE incremental parsing and byte-by-byte feed" {
+    var hs = Socks5Handshake.init();
+
+    // Greeting: No-Auth
+    const r1 = hs.feed(&[_]u8{ 5, 1, 0 });
+    try std.testing.expect(r1 == .send_method_reply);
+    try std.testing.expectEqual(AuthMethod.no_auth, r1.send_method_reply.method);
+
+    // UDP ASSOCIATE byte-by-byte
+    const req = [_]u8{ 5, 3, 0, 1, 127, 0, 0, 1, 0x1F, 0x90 };
+    for (req[0 .. req.len - 1]) |b| {
+        const res = hs.feed(&[_]u8{b});
+        try std.testing.expectEqual(FeedResult.need_more, res);
+    }
+    const final_res = hs.feed(&[_]u8{req[req.len - 1]});
+    switch (final_res) {
+        .request_done => |r| {
+            try std.testing.expectEqual(Command.udp_associate, r.request.command);
+            try std.testing.expectEqual(TargetEndpoint.initIpv4([_]u8{ 127, 0, 0, 1 }, 8080), r.request.endpoint);
+            try std.testing.expectEqual(@as(usize, 1), r.consumed);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "socks5 handshake FSM: UDP ASSOCIATE preserves early payload" {
+    var hs = Socks5Handshake.init();
+    _ = hs.feed(&[_]u8{ 5, 1, 0 });
+
+    const req_with_payload = [_]u8{
+        5,   3,   0,   1,   10,  0,   0,   1,   0x00, 0x35, // UDP ASSOCIATE 10.0.0.1:53
+        'u', 'd', 'p', '_', 'd', 'a', 't', 'a',
+    };
+    const res = hs.feed(&req_with_payload);
+    switch (res) {
+        .request_done => |r| {
+            try std.testing.expectEqual(Command.udp_associate, r.request.command);
+            try std.testing.expectEqual(@as(usize, 10), r.consumed);
+            // Remaining 8 bytes are payload:
+            try std.testing.expectEqualStrings("udp_data", req_with_payload[r.consumed..]);
+        },
+        else => return error.TestUnexpectedResult,
+    }
 }
