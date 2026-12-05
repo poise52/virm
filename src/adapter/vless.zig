@@ -1,6 +1,7 @@
 const std = @import("std");
 const sys = @import("../platform/sys.zig");
 const address = @import("../core/address.zig");
+const user_registry = @import("../core/user_registry.zig");
 const dns_resolver = @import("../dns/resolver.zig");
 const vless_proto = @import("../protocol/vless.zig");
 const router_mod = @import("../routing/router.zig");
@@ -38,7 +39,8 @@ pub const VlessInboundTlsOptions = struct {
 };
 
 pub const VlessInboundOptions = struct {
-    users: []const [16]u8,
+    users: []const [16]u8 = &.{},
+    user_registry: ?*user_registry.UserRegistry = null,
     tls: VlessInboundTlsOptions = .{},
     transport: framing_mod.TransportOptions = .{},
     dns_config: ?dns_resolver.Config = null,
@@ -130,6 +132,18 @@ pub const VlessServer = struct {
     udp_gen: []u24,
     dns: ?dns_resolver.DnsResolver,
     pending_dns: []?PendingDns,
+    poller_hook: ?PollerEventHook = null,
+    reload_hook: ?ReloadConfigHook = null,
+
+    pub const PollerEventHook = struct {
+        ctx: *anyopaque,
+        cb: *const fn (ctx: *anyopaque, poller: *poller_mod.Poller, ev: poller_mod.ReadyEvent) bool,
+    };
+
+    pub const ReloadConfigHook = struct {
+        ctx: *anyopaque,
+        cb: *const fn (ctx: *anyopaque, server: *VlessServer) void,
+    };
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -138,7 +152,7 @@ pub const VlessServer = struct {
         cfg: WorkerConfig,
         opts: VlessInboundOptions,
     ) !VlessServer {
-        if (opts.users.len == 0) return VlessAdapterError.InvalidUsers;
+        if (opts.user_registry == null and opts.users.len == 0) return VlessAdapterError.InvalidUsers;
         if (opts.tls.enabled) {
             if (!security_pool.tls_enabled) return security.SecurityError.TlsDisabled;
             if (opts.tls.cert_pem == null or opts.tls.key_pem == null) {
@@ -151,6 +165,7 @@ pub const VlessServer = struct {
 
         var worker = try Worker.init(allocator, listener_fd, cfg);
         errdefer worker.deinit(allocator);
+        if (opts.user_registry) |reg| worker.attachUserRegistry(reg);
 
         var sec_pool: ?SecurityPool = null;
         var security_idx: []?u16 = &.{};
@@ -334,6 +349,27 @@ pub const VlessServer = struct {
         return self.worker.stepWithHandler(max_wait_ms, self);
     }
 
+    pub fn reloadRouter(self: *VlessServer, new_router: router_mod.Router) void {
+        self.router = new_router;
+    }
+
+    pub fn onPollerEvent(self: *VlessServer, w: *Worker, ev: poller_mod.ReadyEvent, _: i64) bool {
+        if (self.poller_hook) |hook| {
+            return hook.cb(hook.ctx, &w.poller, ev);
+        }
+        return false;
+    }
+
+    pub fn onSessionEvict(self: *VlessServer, _: *Worker, slot: u32, _: u24) void {
+        self.cleanupAuxForSlot(slot);
+    }
+
+    pub fn onReloadConfig(self: *VlessServer, _: *Worker) void {
+        if (self.reload_hook) |hook| {
+            hook.cb(hook.ctx, self);
+        }
+    }
+
     pub fn activeSessions(self: *const VlessServer) u32 {
         return self.worker.sessions.activeCount();
     }
@@ -504,6 +540,11 @@ pub const VlessServer = struct {
         w.enterRelay(slot, gen);
         if (plen > 0) {
             const out = duplex_pump.pumpWrite(sys, s.target_fd, .client_to_target, &s.lifecycle, &w.pool);
+            if (out.bytes_written > 0) {
+                if (s.user_record) |rec| {
+                    _ = rec.bytes_up.fetchAdd(out.bytes_written, .monotonic);
+                }
+            }
             w.applyPumpOutcome(slot, gen, .client_to_target, out);
         }
     }
@@ -846,7 +887,22 @@ pub const VlessServer = struct {
                 return null;
             },
             .done => |rd| {
-                if (!isAuthorizedUuid(self.users, rd.request.uuid)) {
+                if (self.opts.user_registry) |reg| {
+                    const rec = reg.acquireByUuid(rd.request.uuid) orelse {
+                        self.abortSession(w, slot, gen);
+                        return null;
+                    };
+                    const saved_epoch = rec.epoch();
+                    if (!w.registerSessionUser(slot, gen, rec, saved_epoch)) {
+                        reg.releaseUser(rec);
+                        self.abortSession(w, slot, gen);
+                        return null;
+                    }
+                    if (rec.status.load(.acquire) != .active or rec.epoch() != saved_epoch) {
+                        self.abortSession(w, slot, gen);
+                        return null;
+                    }
+                } else if (!isAuthorizedUuid(self.users, rd.request.uuid)) {
                     self.abortSession(w, slot, gen);
                     return null;
                 }
@@ -1268,6 +1324,11 @@ pub const VlessServer = struct {
                                 w.setInterest(slot, gen, .client, .{ .read = false, .write = s.client_interest.write });
                             }
                             const out = duplex_pump.pumpWrite(sys, s.target_fd, .client_to_target, &s.lifecycle, &w.pool);
+                            if (out.bytes_written > 0) {
+                                if (s.user_record) |rec| {
+                                    _ = rec.bytes_up.fetchAdd(out.bytes_written, .monotonic);
+                                }
+                            }
                             self.applyTlsTargetWriteOutcome(w, slot, gen, out, now_ms);
                         } else {
                             var pong_buf: [ws_mod.MAX_HEADER_LEN + ws_mod.MAX_CONTROL_PAYLOAD]u8 = undefined;
@@ -1311,6 +1372,11 @@ pub const VlessServer = struct {
                                                 w.setInterest(slot, gen, .client, .{ .read = false, .write = s.client_interest.write });
                                             }
                                             const out = duplex_pump.pumpWrite(sys, s.target_fd, .client_to_target, &s.lifecycle, &w.pool);
+                                            if (out.bytes_written > 0) {
+                                                if (s.user_record) |rec| {
+                                                    _ = rec.bytes_up.fetchAdd(out.bytes_written, .monotonic);
+                                                }
+                                            }
                                             self.applyTlsTargetWriteOutcome(w, slot, gen, out, now_ms);
                                             if (w.sessions.get(slot, gen) == null or self.states[slot] != .relay_framed_tcp) {
                                                 w.pool.release(handle) catch {};
@@ -1447,6 +1513,11 @@ pub const VlessServer = struct {
         if (w.sessions.get(slot, gen) == null or self.states[slot] != .relay_framed_tcp) return;
         if (ev.writable) {
             const out = duplex_pump.pumpWrite(sys, s.target_fd, .client_to_target, &s.lifecycle, &w.pool);
+            if (out.bytes_written > 0) {
+                if (s.user_record) |rec| {
+                    _ = rec.bytes_up.fetchAdd(out.bytes_written, .monotonic);
+                }
+            }
             self.applyTlsTargetWriteOutcome(w, slot, gen, out, now_ms);
         }
     }
@@ -1498,6 +1569,9 @@ pub const VlessServer = struct {
                     if (n == 0) {
                         self.abortSession(w, slot, gen);
                         return;
+                    }
+                    if (s.user_record) |rec| {
+                        _ = rec.bytes_down.fetchAdd(n, .monotonic);
                     }
                     if (is_ws) self.ws_tx_rem[slot] -= @intCast(n);
                     const res = s.lifecycle.onDestWrite(.target_to_client, n) catch {
@@ -1654,7 +1728,13 @@ pub const VlessServer = struct {
                 },
                 .frame => |f| {
                     off += f.consumed;
-                    _ = sys.sendTo(ust.udp_fd, f.payload, ust.target_sa.asSockAddr(), ust.target_sa.len) catch {};
+                    if (sys.sendTo(ust.udp_fd, f.payload, ust.target_sa.asSockAddr(), ust.target_sa.len)) |_| {
+                        if (w.sessions.get(slot, gen)) |s| {
+                            if (s.user_record) |rec| {
+                                _ = rec.bytes_up.fetchAdd(f.payload.len, .monotonic);
+                            }
+                        }
+                    } else |_| {}
                 },
             }
         }
@@ -1708,6 +1788,9 @@ pub const VlessServer = struct {
                 };
                 switch (wr) {
                     .written => |n| {
+                        if (s.user_record) |rec| {
+                            _ = rec.bytes_down.fetchAdd(n, .monotonic);
+                        }
                         const res = s.lifecycle.onDestWrite(.target_to_client, n) catch {
                             self.abortSession(w, slot, gen);
                             return;
@@ -1733,6 +1816,9 @@ pub const VlessServer = struct {
                         if (n == 0) {
                             self.abortSession(w, slot, gen);
                             return;
+                        }
+                        if (s.user_record) |rec| {
+                            _ = rec.bytes_down.fetchAdd(n, .monotonic);
                         }
                         const res = s.lifecycle.onDestWrite(.target_to_client, n) catch {
                             self.abortSession(w, slot, gen);

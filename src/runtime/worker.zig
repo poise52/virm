@@ -8,6 +8,8 @@ const session_table = @import("session_table.zig");
 const deadline_mod = @import("deadline.zig");
 const tcp_lifecycle = @import("tcp_lifecycle.zig");
 const duplex_pump = @import("duplex_pump.zig");
+const user_registry = @import("../core/user_registry.zig");
+const command_queue = @import("command_queue.zig");
 
 const EventToken = poller_mod.EventToken;
 const EventRole = poller_mod.EventRole;
@@ -61,6 +63,9 @@ pub fn WorkerType(comptime Sys: type) type {
             target_interest: Interest = .{},
             client_waiting_pool: bool = false,
             target_waiting_pool: bool = false,
+            user_id: u128 = 0,
+            registered_epoch: u64 = 0,
+            user_record: ?*user_registry.UserRecord = null,
             lifecycle: TcpLifecycle,
         };
 
@@ -73,6 +78,9 @@ pub fn WorkerType(comptime Sys: type) type {
         listener_fd: Sys.Fd,
         listener_gen: u24 = 1,
         cfg: WorkerConfig,
+        cmd_queue: ?*command_queue.CommandQueueType(Sys) = null,
+        user_registry: ?*user_registry.UserRegistry = null,
+        shutdown_requested: bool = false,
 
         pub fn init(allocator: std.mem.Allocator, listener_fd: Sys.Fd, cfg: WorkerConfig) !Self {
             var poller = try Poller.init();
@@ -123,6 +131,9 @@ pub fn WorkerType(comptime Sys: type) type {
             }
             if (self.listener_fd != Sys.invalid_fd) {
                 self.poller.unregister(self.listener_fd, .{ .read = true });
+            }
+            if (self.cmd_queue) |q| {
+                self.poller.unregister(q.wakeupFd(), .{ .read = true });
             }
             self.handshakes.deinit(allocator);
             self.sessions.deinit(allocator);
@@ -297,6 +308,16 @@ pub fn WorkerType(comptime Sys: type) type {
 
             s.lifecycle.abort(&self.pool) catch {};
 
+            if (s.user_record) |rec| {
+                _ = rec.active_conns.fetchSub(1, .acq_rel);
+                if (self.user_registry) |reg| {
+                    reg.releaseUser(rec);
+                }
+                s.user_record = null;
+                s.user_id = 0;
+                s.registered_epoch = 0;
+            }
+
             // Unregister from Poller before closing the fd to prevent stale kernel events on reused fds.
             if (s.client_fd != Sys.invalid_fd) {
                 self.poller.unregister(s.client_fd, s.client_interest);
@@ -310,6 +331,54 @@ pub fn WorkerType(comptime Sys: type) type {
             }
 
             self.sessions.release(slot, gen) catch {};
+        }
+
+        pub fn attachCommandQueue(self: *Self, q: *command_queue.CommandQueueType(Sys)) !void {
+            if (self.cmd_queue) |prev| {
+                self.poller.unregister(prev.wakeupFd(), .{ .read = true });
+            }
+            try self.poller.register(q.wakeupFd(), .{ .read = true }, .{
+                .kind = .wakeup,
+                .role = .none,
+                .gen = 1,
+                .slot = 0,
+            });
+            self.cmd_queue = q;
+        }
+
+        pub fn attachUserRegistry(self: *Self, reg: *user_registry.UserRegistry) void {
+            self.user_registry = reg;
+        }
+
+        pub fn registerSessionUser(self: *Self, slot: u32, gen: u24, rec: *user_registry.UserRecord, epoch: u64) bool {
+            const s = self.sessions.get(slot, gen) orelse return false;
+            s.user_record = rec;
+            s.user_id = rec.user_id;
+            s.registered_epoch = epoch;
+            _ = rec.active_conns.fetchAdd(1, .acq_rel);
+            return true;
+        }
+
+        pub fn evictUserSessions(self: *Self, user_id: u128, target_epoch: u64, handler: anytype) usize {
+            var evicted: usize = 0;
+            var i: usize = 0;
+            while (i < self.sessions.activeCount()) {
+                const slot = self.sessions.activeSlice()[i];
+                const entry = self.sessions.getSlotUnchecked(slot);
+                if (entry.value.user_record != null and
+                    entry.value.user_id == user_id and
+                    entry.value.registered_epoch <= target_epoch)
+                {
+                    if (comptime handlerDecl(@TypeOf(handler), "onSessionEvict")) {
+                        handler.onSessionEvict(self, slot, entry.gen);
+                    }
+                    self.closeSession(slot, entry.gen);
+                    evicted += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            return evicted;
         }
 
         fn handlerDecl(comptime Handler: type, comptime name: []const u8) bool {
@@ -341,6 +410,32 @@ pub fn WorkerType(comptime Sys: type) type {
         }
 
         fn dispatchEvent(self: *Self, ev: ReadyEvent, now_ms: i64, handler: anytype) void {
+            if (ev.token.kind == .wakeup) {
+                if (self.cmd_queue) |q| {
+                    q.drainWakeup();
+                    while (q.pop()) |cmd| {
+                        switch (cmd) {
+                            .evict_user => |ev_cmd| {
+                                _ = self.evictUserSessions(ev_cmd.user_id, ev_cmd.target_epoch, handler);
+                            },
+                            .reload_config => {
+                                if (comptime handlerDecl(@TypeOf(handler), "onReloadConfig")) {
+                                    handler.onReloadConfig(self);
+                                }
+                            },
+                            .shutdown => {
+                                self.shutdown_requested = true;
+                            },
+                        }
+                    }
+                }
+                return;
+            }
+
+            if (comptime handlerDecl(@TypeOf(handler), "onPollerEvent")) {
+                if (handler.onPollerEvent(self, ev, now_ms)) return;
+            }
+
             if (ev.token.kind == .listener) {
                 if (ev.fd) |f| if (f != self.listener_fd) return;
                 if (ev.token.gen != self.listener_gen) return;
@@ -451,6 +546,14 @@ pub fn WorkerType(comptime Sys: type) type {
                 const src_fd = if (role == .client) s.client_fd else s.target_fd;
                 const dst_fd = if (role == .client) s.target_fd else s.client_fd;
                 const out = duplex_pump.pumpRead(Sys, src_fd, dst_fd, dir, &s.lifecycle, &self.pool, ev.eof, now_ms);
+                if (out.bytes_written > 0) {
+                    if (s.user_record) |rec| {
+                        switch (dir) {
+                            .client_to_target => _ = rec.bytes_up.fetchAdd(out.bytes_written, .monotonic),
+                            .target_to_client => _ = rec.bytes_down.fetchAdd(out.bytes_written, .monotonic),
+                        }
+                    }
+                }
                 self.applyPumpOutcome(slot, gen, dir, out);
             }
 
@@ -459,6 +562,14 @@ pub fn WorkerType(comptime Sys: type) type {
                 const dir: Direction = if (role == .target) .client_to_target else .target_to_client;
                 const dst_fd = if (role == .target) s.target_fd else s.client_fd;
                 const out = duplex_pump.pumpWrite(Sys, dst_fd, dir, &s.lifecycle, &self.pool);
+                if (out.bytes_written > 0) {
+                    if (s.user_record) |rec| {
+                        switch (dir) {
+                            .client_to_target => _ = rec.bytes_up.fetchAdd(out.bytes_written, .monotonic),
+                            .target_to_client => _ = rec.bytes_down.fetchAdd(out.bytes_written, .monotonic),
+                        }
+                    }
+                }
                 self.applyPumpOutcome(slot, gen, dir, out);
             }
         }
@@ -621,6 +732,18 @@ test "WorkerType(MockSys) deterministic reply-write WouldBlock and HandshakeTabl
             pub fn unregister(_: *@This(), _: Fd, _: Interest) void {}
             pub fn poll(_: *@This(), _: []ReadyEvent, _: ?i64) !usize {
                 return 0;
+            }
+        };
+
+        pub const WakeupFd = struct {
+            pub fn init() !@This() {
+                return .{};
+            }
+            pub fn deinit(_: *@This()) void {}
+            pub fn notify(_: *const @This()) !void {}
+            pub fn drain(_: *const @This()) void {}
+            pub fn fd(_: *const @This()) Fd {
+                return invalid_fd;
             }
         };
 

@@ -4,6 +4,43 @@ const capability = @import("capability.zig");
 pub const FlowMode = capability.Flow;
 pub const MAX_NAME_LEN: usize = 64;
 
+pub const AtomicU64 = if (@bitSizeOf(usize) >= 64)
+    std.atomic.Value(u64)
+else
+    struct {
+        raw: u64 = 0,
+        lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+        pub fn init(v: u64) @This() {
+            return .{ .raw = v };
+        }
+
+        pub fn load(self: *const @This(), _: std.builtin.AtomicOrder) u64 {
+            const mut = @constCast(self);
+            mut.acquireLock();
+            defer mut.releaseLock();
+            return mut.raw;
+        }
+
+        pub fn fetchAdd(self: *@This(), operand: u64, _: std.builtin.AtomicOrder) u64 {
+            self.acquireLock();
+            defer self.releaseLock();
+            const prev = self.raw;
+            self.raw +%= operand;
+            return prev;
+        }
+
+        fn acquireLock(self: *@This()) void {
+            while (self.lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+                std.atomic.spinLoopHint();
+            }
+        }
+
+        fn releaseLock(self: *@This()) void {
+            self.lock.store(0, .release);
+        }
+    };
+
 pub const UserStatus = enum(u8) {
     active = 0,
     disabled = 1,
@@ -48,11 +85,11 @@ pub const UserRecord = struct {
     name: [MAX_NAME_LEN]u8,
     name_len: u8,
     status: std.atomic.Value(UserStatus),
-    revocation_epoch: std.atomic.Value(u64),
+    revocation_epoch: AtomicU64,
     ref_count: std.atomic.Value(usize),
     active_conns: std.atomic.Value(usize),
-    bytes_up: std.atomic.Value(u64),
-    bytes_down: std.atomic.Value(u64),
+    bytes_up: AtomicU64,
+    bytes_down: AtomicU64,
     credentials: std.atomic.Value(*const UserCredentials),
     next_deferred: ?*UserRecord = null,
 
@@ -151,11 +188,11 @@ pub const UserRegistry = struct {
             .name = name_buf,
             .name_len = @intCast(name.len),
             .status = std.atomic.Value(UserStatus).init(.active),
-            .revocation_epoch = std.atomic.Value(u64).init(1),
+            .revocation_epoch = AtomicU64.init(1),
             .ref_count = std.atomic.Value(usize).init(0),
             .active_conns = std.atomic.Value(usize).init(0),
-            .bytes_up = std.atomic.Value(u64).init(0),
-            .bytes_down = std.atomic.Value(u64).init(0),
+            .bytes_up = AtomicU64.init(0),
+            .bytes_down = AtomicU64.init(0),
             .credentials = std.atomic.Value(*const UserCredentials).init(creds),
             .next_deferred = null,
         };

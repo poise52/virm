@@ -18,6 +18,9 @@ const L4UdpServer = virm.L4UdpServer;
 const VlessServer = virm.VlessServer;
 const VlessForwardServer = virm.VlessForwardServer;
 const DirectOptions = virm.adapter.l4_tcp.DirectOptions;
+const UserRegistry = virm.UserRegistry;
+const CommandQueue = virm.CommandQueue;
+const UdsServer = virm.UdsServer;
 
 const Mode = enum {
     socks5,
@@ -40,6 +43,8 @@ fn printUsage() void {
         \\
         \\Options:
         \\  --config, -c <path.json>         Load engine configuration from JSON file
+        \\  --xray-config <path.json>        Load Xray JSON subset configuration
+        \\  --control-socket <path>          Enable UDS JSON-RPC control plane socket
         \\  --listen, -l <ip:port>           Listener address and port (default: 127.0.0.1:1080)
         \\  --mode, -m <socks5|l4|l4_udp>    Proxy mode (default: socks5)
         \\  --target, -t <ip:port>           Target endpoint for l4/l4_udp mode
@@ -166,13 +171,62 @@ fn runL4Udp(
     }
 }
 
+const ControlLoopCtx = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    config_path: []const u8,
+    is_xray: bool,
+    profile: MemoryProfile,
+    active_snap: *config.ConfigSnapshot,
+    uds: *UdsServer,
+
+    fn onPollerEvent(ctx_ptr: *anyopaque, poller: *virm.Poller, ev: virm.runtime.ReadyEvent) bool {
+        const self: *ControlLoopCtx = @ptrCast(@alignCast(ctx_ptr));
+        return self.uds.dispatchEvent(poller, ev);
+    }
+
+    fn onReloadConfig(ctx_ptr: *anyopaque, server: *VlessServer) void {
+        const self: *ControlLoopCtx = @ptrCast(@alignCast(ctx_ptr));
+        self.reload(server) catch |err| {
+            std.debug.print("Config reload failed: {s}\n", .{@errorName(err)});
+        };
+    }
+
+    fn reload(self: *ControlLoopCtx, server: *VlessServer) !void {
+        const compiled_caps = virm.compiledCapabilities();
+        const json_bytes = try std.Io.Dir.cwd().readFileAlloc(self.io, self.config_path, self.allocator, .limited(1024 * 1024));
+        defer self.allocator.free(json_bytes);
+
+        const next_gen = self.active_snap.generation + 1;
+        const new_snap = if (self.is_xray)
+            try virm.core.xray_import.importFromJsonWithProfile(self.allocator, next_gen, self.profile, json_bytes, compiled_caps)
+        else
+            try config.loadFromJsonWithGeneration(self.allocator, next_gen, json_bytes, compiled_caps);
+        errdefer new_snap.release();
+
+        const new_router = try buildRouter(new_snap.arena.?.allocator(), new_snap.engine);
+        server.reloadRouter(new_router);
+
+        const old_snap = self.active_snap;
+        self.active_snap = new_snap;
+        old_snap.release();
+    }
+};
+
 fn runVlessInbound(
     runtime_alloc: std.mem.Allocator,
+    io: std.Io,
     listen_str: []const u8,
     listen_info: anytype,
     router: Router,
     cfg: virm.WorkerConfig,
     opts: virm.adapter.vless.VlessInboundOptions,
+    control_socket_path: ?[]const u8,
+    config_path: ?[]const u8,
+    is_xray: bool,
+    profile: MemoryProfile,
+    active_snap: ?*config.ConfigSnapshot,
+    flow: capability.Flow,
 ) !void {
     const listener_fd = try sys.createNonBlockingTcpSocket(listen_info.family);
     defer sys.closeSocket(listener_fd);
@@ -180,8 +234,58 @@ fn runVlessInbound(
     try sys.bindSocket(listener_fd, listen_info.sa.asSockAddr(), listen_info.sa.len);
     try sys.listenSocket(listener_fd, 128);
 
-    var server = try VlessServer.init(runtime_alloc, listener_fd, router, cfg, opts);
+    var registry = UserRegistry.initWithIo(runtime_alloc, io);
+    defer registry.deinit();
+
+    var cmd_queue: ?CommandQueue = null;
+    defer if (cmd_queue) |*q| q.deinit(runtime_alloc);
+
+    var effective_opts = opts;
+    if (control_socket_path != null) {
+        for (opts.users, 0..) |uuid, i| {
+            var name_buf: [32]u8 = undefined;
+            const name = std.fmt.bufPrint(&name_buf, "user-{d}", .{i + 1}) catch "user";
+            try registry.addUser(@intCast(i + 1), name, uuid, flow);
+        }
+        cmd_queue = try CommandQueue.initWithIo(runtime_alloc, virm.runtime.command_queue.DEFAULT_CAPACITY, io);
+        effective_opts.user_registry = &registry;
+    }
+
+    var server = try VlessServer.init(runtime_alloc, listener_fd, router, cfg, effective_opts);
     defer server.deinit();
+
+    var uds_opt: ?UdsServer = null;
+    defer if (uds_opt) |*uds| uds.deinit(runtime_alloc, &server.worker.poller);
+
+    var ctrl_ctx: ControlLoopCtx = undefined;
+    var has_ctrl_ctx = false;
+    defer if (has_ctrl_ctx) ctrl_ctx.active_snap.release();
+    if (control_socket_path) |sock_path| {
+        try server.worker.attachCommandQueue(&cmd_queue.?);
+        uds_opt = try UdsServer.init(runtime_alloc, .{ .socket_path = sock_path }, &registry, &cmd_queue.?);
+        try uds_opt.?.register(&server.worker.poller);
+
+        ctrl_ctx = .{
+            .allocator = runtime_alloc,
+            .io = io,
+            .config_path = config_path orelse "",
+            .is_xray = is_xray,
+            .profile = profile,
+            .active_snap = active_snap.?.retain(),
+            .uds = &uds_opt.?,
+        };
+        has_ctrl_ctx = true;
+        server.poller_hook = .{
+            .ctx = @ptrCast(&ctrl_ctx),
+            .cb = ControlLoopCtx.onPollerEvent,
+        };
+        if (config_path != null) {
+            server.reload_hook = .{
+                .ctx = @ptrCast(&ctrl_ctx),
+                .cb = ControlLoopCtx.onReloadConfig,
+            };
+        }
+    }
 
     std.debug.print("virm listening on {s} (mode=vless, tls={}, users={d})\n", .{
         listen_str,
@@ -189,7 +293,7 @@ fn runVlessInbound(
         opts.users.len,
     });
 
-    while (true) {
+    while (!server.worker.shutdown_requested) {
         _ = server.step(500) catch |err| {
             std.debug.print("Reactor step error: {s}\n", .{@errorName(err)});
             break;
@@ -250,6 +354,8 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(cli_arena);
 
     var config_path: ?[]const u8 = null;
+    var xray_config_path: ?[]const u8 = null;
+    var control_socket_path: ?[]const u8 = null;
     var listen_str: []const u8 = "127.0.0.1:1080";
     var mode: Mode = .socks5;
     var target_str: ?[]const u8 = null;
@@ -261,6 +367,10 @@ pub fn main(init: std.process.Init) !void {
         const arg = args[idx];
         if (std.mem.eql(u8, arg, "--config") or std.mem.eql(u8, arg, "-c")) {
             config_path = try nextArg(args, &idx, arg);
+        } else if (std.mem.eql(u8, arg, "--xray-config")) {
+            xray_config_path = try nextArg(args, &idx, arg);
+        } else if (std.mem.eql(u8, arg, "--control-socket")) {
+            control_socket_path = try nextArg(args, &idx, arg);
         } else if (std.mem.eql(u8, arg, "--listen") or std.mem.eql(u8, arg, "-l")) {
             listen_str = try nextArg(args, &idx, arg);
         } else if (std.mem.eql(u8, arg, "--mode") or std.mem.eql(u8, arg, "-m")) {
@@ -318,10 +428,21 @@ pub fn main(init: std.process.Init) !void {
     else
         std.heap.smp_allocator;
 
-    if (config_path) |path| {
+    if (config_path != null and xray_config_path != null) {
+        std.debug.print("Error: --config and --xray-config are mutually exclusive\n", .{});
+        return error.InvalidArguments;
+    }
+
+    const active_cfg_path: ?[]const u8 = config_path orelse xray_config_path;
+    const is_xray = xray_config_path != null;
+
+    if (active_cfg_path) |path| {
         const json_bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, cli_arena, .limited(1024 * 1024));
         const compiled_caps = virm.compiledCapabilities();
-        const snap = config.loadFromJson(runtime_alloc, json_bytes, compiled_caps) catch |err| {
+        const snap = (if (is_xray)
+            virm.core.xray_import.importFromJsonWithProfile(runtime_alloc, 1, profile, json_bytes, compiled_caps)
+        else
+            config.loadFromJson(runtime_alloc, json_bytes, compiled_caps)) catch |err| {
             std.debug.print("Config error: {s}\n", .{@errorName(err)});
             return err;
         };
@@ -411,7 +532,7 @@ pub fn main(init: std.process.Init) !void {
                 else
                     null;
                 const alpn = try buildAlpnSlices(cli_arena, inb.tls.alpn);
-                try runVlessInbound(runtime_alloc, inb.listen, listen_info, router, cfg, .{
+                try runVlessInbound(runtime_alloc, init.io, inb.listen, listen_info, router, cfg, .{
                     .users = uuids,
                     .tls = .{
                         .enabled = tls_enabled,
@@ -422,7 +543,7 @@ pub fn main(init: std.process.Init) !void {
                     .dns_config = dns_cfg,
                     .direct_opts = direct_opts,
                     .prefer_ipv6 = prefer_ipv6,
-                });
+                }, control_socket_path, active_cfg_path, is_xray, profile, snap, inb.flow);
             },
             else => return capability.CapabilityError.UnsupportedProtocol,
         }

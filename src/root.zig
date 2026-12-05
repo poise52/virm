@@ -8,6 +8,13 @@ pub const core = struct {
     pub const address = @import("core/address.zig");
     pub const capability = @import("core/capability.zig");
     pub const config = @import("core/config.zig");
+    pub const user_registry = @import("core/user_registry.zig");
+    pub const xray_import = @import("core/xray_import.zig");
+};
+
+pub const control = struct {
+    pub const jsonrpc = @import("control/jsonrpc.zig");
+    pub const uds_server = @import("control/uds_server.zig");
 };
 
 pub const dns = struct {
@@ -63,6 +70,16 @@ pub const TcpLifecycle = runtime.TcpLifecycle;
 pub const Worker = runtime.Worker;
 pub const WorkerType = runtime.WorkerType;
 pub const WorkerConfig = runtime.WorkerConfig;
+pub const CommandQueue = runtime.CommandQueue;
+pub const CommandQueueType = runtime.CommandQueueType;
+pub const WorkerCommand = runtime.WorkerCommand;
+pub const EvictUserCmd = runtime.EvictUserCmd;
+pub const UserRegistry = core.user_registry.UserRegistry;
+pub const UserRecord = core.user_registry.UserRecord;
+pub const UserStats = core.user_registry.UserStats;
+pub const UdsServer = control.uds_server.UdsServer;
+pub const UdsConfig = control.uds_server.UdsConfig;
+pub const SocketMode = control.uds_server.SocketMode;
 pub const DatagramPump = runtime.DatagramPump;
 pub const DnsResolver = dns.resolver.DnsResolver;
 
@@ -107,6 +124,11 @@ test {
     std.testing.refAllDecls(core.address);
     std.testing.refAllDecls(core.capability);
     std.testing.refAllDecls(core.config);
+    std.testing.refAllDecls(core.user_registry);
+    std.testing.refAllDecls(core.xray_import);
+    std.testing.refAllDecls(control);
+    std.testing.refAllDecls(control.jsonrpc);
+    std.testing.refAllDecls(control.uds_server);
     std.testing.refAllDecls(dns);
     std.testing.refAllDecls(dns.resolver);
     std.testing.refAllDecls(runtime);

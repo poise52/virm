@@ -21,6 +21,8 @@ pub const PumpOutcome = struct {
     aborted: bool = false,
     terminated: bool = false,
     drain_deadline_ms: ?i64 = null,
+    bytes_read: usize = 0,
+    bytes_written: usize = 0,
 };
 
 /// Attempts a write-first flush of `buf[offset.*..]` before registering WRITE interest.
@@ -72,6 +74,7 @@ pub fn pumpRead(
                     return out;
                 };
                 out.unregister_source_read = read_act.unregister_source_read;
+                out.bytes_read = n;
                 // Do not treat eof_hint as EOF on .Ok: kernel receive buffer may still hold bytes.
                 return mergeWrite(out, pumpWrite(Sys, dest_fd, dir, lifecycle, pool));
             },
@@ -114,6 +117,7 @@ pub fn pumpRead(
                 return out;
             };
             out.unregister_source_read = read_act.unregister_source_read;
+            out.bytes_read = n;
             return mergeWrite(out, pumpWrite(Sys, dest_fd, dir, lifecycle, pool));
         },
         .Eof => {
@@ -158,6 +162,7 @@ pub fn pumpWrite(
                     out.aborted = true;
                     return out;
                 }
+                out.bytes_written += written;
                 const wr = lifecycle.onDestWrite(dir, written) catch {
                     lifecycle.abort(pool) catch {};
                     out.aborted = true;
@@ -215,6 +220,7 @@ fn mergeWrite(read_out: PumpOutcome, write_out: PumpOutcome) PumpOutcome {
     merged.want_dest_write = write_out.want_dest_write;
     merged.unregister_dest_write = write_out.unregister_dest_write;
     merged.terminated = merged.terminated or write_out.terminated;
+    merged.bytes_written = write_out.bytes_written;
     return merged;
 }
 

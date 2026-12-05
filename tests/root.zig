@@ -9,6 +9,7 @@ pub const l4_tcp_test = @import("l4_tcp_test.zig");
 pub const tls_test = @import("tls_test.zig");
 pub const vless_test = @import("vless_test.zig");
 pub const transport_test = @import("transport_test.zig");
+pub const control_test = @import("control_test.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -21,4 +22,5 @@ test {
     std.testing.refAllDecls(tls_test);
     std.testing.refAllDecls(vless_test);
     std.testing.refAllDecls(transport_test);
+    std.testing.refAllDecls(control_test);
 }
