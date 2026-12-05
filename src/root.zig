@@ -42,6 +42,12 @@ pub const security = struct {
     pub const layer = @import("security/layer.zig");
 };
 
+pub const transport = struct {
+    pub const httpupgrade = @import("transport/httpupgrade.zig");
+    pub const ws = @import("transport/ws.zig");
+    pub const framing = @import("transport/framing.zig");
+};
+
 pub const sys = platform.sys;
 pub const Address = core.address.Address;
 pub const Endpoint = core.address.Endpoint;
@@ -87,6 +93,8 @@ pub const SecurityLayer = security.layer.SecurityLayer;
 pub fn compiledCapabilities() core.capability.CompiledCapabilities {
     return .{
         .has_tls = security.pool.tls_enabled,
+        .has_httpupgrade = true,
+        .has_ws = true,
         .has_vless = true,
     };
 }
@@ -118,4 +126,8 @@ test {
     std.testing.refAllDecls(security);
     std.testing.refAllDecls(security.pool);
     std.testing.refAllDecls(security.layer);
+    std.testing.refAllDecls(transport);
+    std.testing.refAllDecls(transport.httpupgrade);
+    std.testing.refAllDecls(transport.ws);
+    std.testing.refAllDecls(transport.framing);
 }

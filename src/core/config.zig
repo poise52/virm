@@ -45,6 +45,15 @@ pub const RuntimeBudgets = struct {
     }
 };
 
+/// Transport framing configuration for HTTPUpgrade and WebSocket streams.
+pub const TransportConfig = struct {
+    type: capability.Transport = .raw,
+    path: []const u8 = "/",
+    host: ?[]const u8 = null,
+    max_early_data: u32 = 0,
+    early_data_header_name: []const u8 = "Sec-WebSocket-Protocol",
+};
+
 /// TLS configuration shared by inbound listeners and outbound connectors.
 pub const TlsConfig = struct {
     enabled: bool = false,
@@ -61,6 +70,7 @@ pub const InboundConfig = struct {
     protocol: capability.Protocol,
     listen: []const u8,
     transport: capability.Transport = .raw,
+    transport_config: ?TransportConfig = null,
     security: capability.Security = .plain,
     flow: capability.Flow = .none,
     network: ?capability.Network = null,
@@ -85,6 +95,11 @@ pub const InboundConfig = struct {
         if (self.security == .plain and self.tls.enabled) return .tls;
         return self.security;
     }
+
+    pub fn effectiveTransport(self: InboundConfig) capability.Transport {
+        if (self.transport_config) |tc| return tc.type;
+        return self.transport;
+    }
 };
 
 /// Declarative outbound handler configuration.
@@ -92,6 +107,7 @@ pub const OutboundConfig = struct {
     tag: []const u8,
     protocol: capability.Protocol,
     transport: capability.Transport = .raw,
+    transport_config: ?TransportConfig = null,
     security: capability.Security = .plain,
     flow: capability.Flow = .none,
     network: capability.Network = .tcp_udp,
@@ -105,6 +121,11 @@ pub const OutboundConfig = struct {
     pub fn effectiveSecurity(self: OutboundConfig) capability.Security {
         if (self.security == .plain and self.tls.enabled) return .tls;
         return self.security;
+    }
+
+    pub fn effectiveTransport(self: OutboundConfig) capability.Transport {
+        if (self.transport_config) |tc| return tc.type;
+        return self.transport;
     }
 };
 
@@ -282,11 +303,16 @@ fn validateEngineConfig(
 
         const inb_sec = inb.effectiveSecurity();
         if (inb.security == .reality and inb.tls.enabled) return ConfigError.InvalidConfig;
+        const inb_transport = inb.effectiveTransport();
+        if (inb.transport_config) |tc| {
+            if (inb.transport != .raw and inb.transport != tc.type) return ConfigError.InvalidConfig;
+            try validateTransportConfig(tc);
+        }
 
         try capability.validate(.{
             .direction = .inbound,
             .protocol = inb.protocol,
-            .transport = inb.transport,
+            .transport = inb_transport,
             .security = inb_sec,
             .flow = inb.flow,
             .network = inb.effectiveNetwork(),
@@ -327,11 +353,16 @@ fn validateEngineConfig(
 
         const out_sec = out.effectiveSecurity();
         if (out.security == .reality and out.tls.enabled) return ConfigError.InvalidConfig;
+        const out_transport = out.effectiveTransport();
+        if (out.transport_config) |tc| {
+            if (out.transport != .raw and out.transport != tc.type) return ConfigError.InvalidConfig;
+            try validateTransportConfig(tc);
+        }
 
         try capability.validate(.{
             .direction = .outbound,
             .protocol = out.protocol,
-            .transport = out.transport,
+            .transport = out_transport,
             .security = out_sec,
             .flow = out.flow,
             .network = out.network,
@@ -371,6 +402,21 @@ fn validateEngineConfig(
         if (rule.ipv4_cidr) |cidr| try validateCidr(cidr, true);
         if (rule.ipv6_cidr) |cidr| try validateCidr(cidr, false);
     }
+}
+
+fn validateTransportConfig(tc: TransportConfig) ConfigError!void {
+    if (tc.path.len == 0 or tc.path[0] != '/') return ConfigError.InvalidConfig;
+    for (tc.path) |ch| {
+        if (ch == ' ' or ch == '\r' or ch == '\n') return ConfigError.InvalidConfig;
+    }
+    if (tc.host) |h| {
+        if (h.len == 0) return ConfigError.InvalidConfig;
+        for (h) |ch| {
+            if (ch == '\r' or ch == '\n') return ConfigError.InvalidConfig;
+        }
+    }
+    if (tc.early_data_header_name.len == 0) return ConfigError.InvalidConfig;
+    if (tc.max_early_data > 0 and tc.type != .ws) return ConfigError.InvalidConfig;
 }
 
 fn isValidUuidOrString(text: []const u8) bool {

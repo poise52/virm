@@ -73,6 +73,8 @@ pub const CompiledCapabilities = struct {
     /// Returns capabilities compiled into the current build target.
     pub fn current() CompiledCapabilities {
         return .{
+            .has_httpupgrade = true,
+            .has_ws = true,
             .has_vless = true,
         };
     }

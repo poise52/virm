@@ -13,6 +13,8 @@ const worker_mod = @import("../runtime/worker.zig");
 const l4_tcp = @import("l4_tcp.zig");
 const security = @import("../security/layer.zig");
 const security_pool = @import("../security/pool.zig");
+const framing_mod = @import("../transport/framing.zig");
+const ws_mod = @import("../transport/ws.zig");
 
 pub const Worker = worker_mod.Worker;
 pub const WorkerConfig = worker_mod.WorkerConfig;
@@ -38,6 +40,7 @@ pub const VlessInboundTlsOptions = struct {
 pub const VlessInboundOptions = struct {
     users: []const [16]u8,
     tls: VlessInboundTlsOptions = .{},
+    transport: framing_mod.TransportOptions = .{},
     dns_config: ?dns_resolver.Config = null,
     direct_opts: l4_tcp.DirectOptions = .{},
     prefer_ipv6: bool = false,
@@ -56,6 +59,7 @@ pub const VlessOutboundOptions = struct {
     server_addr: address.Endpoint,
     uuid: [16]u8,
     tls: VlessOutboundTlsOptions = .{},
+    transport: framing_mod.TransportOptions = .{},
     direct_opts: l4_tcp.DirectOptions = .{},
     prefer_ipv6: bool = false,
 };
@@ -63,12 +67,15 @@ pub const VlessOutboundOptions = struct {
 const SessionState = enum(u4) {
     none,
     tls_handshake,
+    transport_handshake,
+    transport_101_flush,
+    transport_reject,
     vless_request,
     dns_resolving,
     tcp_connecting,
     sending_response,
     relay_plain_tcp,
-    relay_tls_tcp,
+    relay_framed_tcp,
     relay_udp,
     closing_tls,
 };
@@ -107,7 +114,14 @@ pub const VlessServer = struct {
     session_gens: []u24,
     req_cmds: []vless_proto.Command,
     req_ports: []u16,
+    resp_buf: [][2 + ws_mod.MAX_HEADER_LEN]u8,
+    resp_len: []u8,
     resp_off: []u8,
+    framings: []framing_mod.TransportFraming,
+    ws_tx_hdr: [][ws_mod.MAX_HEADER_LEN]u8,
+    ws_tx_hdr_len: []u8,
+    ws_tx_hdr_off: []u8,
+    ws_tx_rem: []u32,
     hs_parsers: session_table.SessionTable(vless_proto.VlessRequestParser),
     hs_parser_slot: []u32,
     hs_parser_gen: []u24,
@@ -172,9 +186,41 @@ pub const VlessServer = struct {
         errdefer allocator.free(req_ports);
         @memset(req_ports, 0);
 
+        const resp_buf = try allocator.alloc([2 + ws_mod.MAX_HEADER_LEN]u8, cap);
+        errdefer allocator.free(resp_buf);
+
+        const resp_len = try allocator.alloc(u8, cap);
+        errdefer allocator.free(resp_len);
+        @memset(resp_len, 0);
+
         const resp_off = try allocator.alloc(u8, cap);
         errdefer allocator.free(resp_off);
         @memset(resp_off, 0);
+
+        var framings: []framing_mod.TransportFraming = &.{};
+        var ws_tx_hdr: [][ws_mod.MAX_HEADER_LEN]u8 = &.{};
+        var ws_tx_hdr_len: []u8 = &.{};
+        var ws_tx_hdr_off: []u8 = &.{};
+        var ws_tx_rem: []u32 = &.{};
+        if (opts.transport.type != .raw) {
+            framings = try allocator.alloc(framing_mod.TransportFraming, cap);
+            errdefer allocator.free(framings);
+            @memset(framings, .raw);
+
+            if (opts.transport.type == .ws) {
+                ws_tx_hdr = try allocator.alloc([ws_mod.MAX_HEADER_LEN]u8, cap);
+                errdefer allocator.free(ws_tx_hdr);
+                ws_tx_hdr_len = try allocator.alloc(u8, cap);
+                errdefer allocator.free(ws_tx_hdr_len);
+                @memset(ws_tx_hdr_len, 0);
+                ws_tx_hdr_off = try allocator.alloc(u8, cap);
+                errdefer allocator.free(ws_tx_hdr_off);
+                @memset(ws_tx_hdr_off, 0);
+                ws_tx_rem = try allocator.alloc(u32, cap);
+                errdefer allocator.free(ws_tx_rem);
+                @memset(ws_tx_rem, 0);
+            }
+        }
 
         var hs_parsers = try session_table.SessionTable(vless_proto.VlessRequestParser).init(allocator, cfg.budgets.handshakes);
         errdefer hs_parsers.deinit(allocator);
@@ -221,7 +267,14 @@ pub const VlessServer = struct {
             .session_gens = session_gens,
             .req_cmds = req_cmds,
             .req_ports = req_ports,
+            .resp_buf = resp_buf,
+            .resp_len = resp_len,
             .resp_off = resp_off,
+            .framings = framings,
+            .ws_tx_hdr = ws_tx_hdr,
+            .ws_tx_hdr_len = ws_tx_hdr_len,
+            .ws_tx_hdr_off = ws_tx_hdr_off,
+            .ws_tx_rem = ws_tx_rem,
             .hs_parsers = hs_parsers,
             .hs_parser_slot = hs_parser_slot,
             .hs_parser_gen = hs_parser_gen,
@@ -252,6 +305,17 @@ pub const VlessServer = struct {
         self.allocator.free(self.hs_parser_gen);
         self.allocator.free(self.hs_parser_slot);
         self.allocator.free(self.resp_off);
+        self.allocator.free(self.resp_len);
+        self.allocator.free(self.resp_buf);
+        if (self.framings.len > 0) {
+            if (self.ws_tx_hdr.len > 0) {
+                self.allocator.free(self.ws_tx_rem);
+                self.allocator.free(self.ws_tx_hdr_off);
+                self.allocator.free(self.ws_tx_hdr_len);
+                self.allocator.free(self.ws_tx_hdr);
+            }
+            self.allocator.free(self.framings);
+        }
         self.allocator.free(self.req_ports);
         self.allocator.free(self.req_cmds);
         self.allocator.free(self.session_gens);
@@ -315,11 +379,20 @@ pub const VlessServer = struct {
         const slot = handle.slot;
         self.session_gens[slot] = handle.gen;
         self.states[slot] = .none;
+        self.resp_len[slot] = 0;
         self.resp_off[slot] = 0;
         self.hs_parser_slot[slot] = 0;
         self.hs_parser_gen[slot] = 0;
         self.udp_slot[slot] = 0;
         self.udp_gen[slot] = 0;
+        if (self.framings.len > 0) {
+            self.framings[slot] = framing_mod.TransportFraming.init(.server, self.opts.transport);
+        }
+        if (self.ws_tx_hdr_len.len > 0) {
+            self.ws_tx_hdr_len[slot] = 0;
+            self.ws_tx_hdr_off[slot] = 0;
+            self.ws_tx_rem[slot] = 0;
+        }
         if (self.pending_dns.len > 0) self.pending_dns[slot] = null;
 
         if (self.opts.tls.enabled) {
@@ -338,13 +411,7 @@ pub const VlessServer = struct {
             self.states[slot] = .tls_handshake;
             self.driveTlsHandshake(w, slot, handle.gen, now_ms);
         } else {
-            const p_handle = self.hs_parsers.allocate(vless_proto.VlessRequestParser.init()) catch {
-                self.abortSession(w, slot, handle.gen);
-                return;
-            };
-            self.hs_parser_slot[slot] = p_handle.slot;
-            self.hs_parser_gen[slot] = p_handle.gen;
-            self.states[slot] = .vless_request;
+            self.beginTransportOrVless(w, slot, handle.gen, now_ms);
         }
     }
 
@@ -359,9 +426,12 @@ pub const VlessServer = struct {
         if (w.sessions.get(slot, gen) == null) return;
         switch (self.states[slot]) {
             .tls_handshake => self.driveTlsHandshake(w, slot, gen, now_ms),
+            .transport_handshake => self.driveTransportHandshake(w, slot, gen, ev.eof, now_ms),
+            .transport_101_flush => self.flushTransport101(w, slot, gen, now_ms),
+            .transport_reject => self.flushTransportReject(w, slot, gen),
             .vless_request => self.readVlessRequest(w, slot, gen, ev.eof, now_ms),
             .sending_response => self.flushTlsResponse(w, slot, gen, now_ms),
-            .relay_tls_tcp => self.handleTlsRelayClientEvent(w, slot, gen, ev, now_ms),
+            .relay_framed_tcp => self.handleTlsRelayClientEvent(w, slot, gen, ev, now_ms),
             .relay_udp => self.handleUdpClientEvent(w, slot, gen, ev, now_ms),
             .closing_tls => self.driveTlsClose(w, slot, gen, now_ms),
             else => {},
@@ -458,7 +528,7 @@ pub const VlessServer = struct {
         if (slot >= self.states.len) return;
         const s = w.sessions.get(slot, gen) orelse return;
 
-        if (self.states[slot] == .relay_tls_tcp and ev.token.role == .target) {
+        if (self.states[slot] == .relay_framed_tcp and ev.token.role == .target) {
             if (ev.fd) |f| if (f != s.target_fd) return;
             self.handleTlsRelayTargetEvent(w, slot, gen, ev, now_ms);
             return;
@@ -554,6 +624,17 @@ pub const VlessServer = struct {
         }
     }
 
+    fn secPoolPtr(self: *VlessServer) *SecurityPool {
+        return if (self.sec_pool) |*p| p else undefined;
+    }
+
+    var raw_framing_fallback: framing_mod.TransportFraming = .raw;
+
+    fn getFraming(self: *VlessServer, slot: u32) *framing_mod.TransportFraming {
+        if (self.framings.len == 0) return &raw_framing_fallback;
+        return &self.framings[slot];
+    }
+
     fn driveTlsHandshake(self: *VlessServer, w: *Worker, slot: u32, gen: u24, now_ms: i64) void {
         const layer = self.getSecurityLayer(slot);
         const pool = &self.sec_pool.?;
@@ -564,24 +645,289 @@ pub const VlessServer = struct {
         switch (step_res) {
             .want_read => w.setInterest(slot, gen, .client, .{ .read = true, .write = false }),
             .want_write => w.setInterest(slot, gen, .client, .{ .read = false, .write = true }),
-            .complete => {
-                const p_handle = self.hs_parsers.allocate(vless_proto.VlessRequestParser.init()) catch {
+            .complete => self.beginTransportOrVless(w, slot, gen, now_ms),
+        }
+    }
+
+    fn beginTransportOrVless(self: *VlessServer, w: *Worker, slot: u32, gen: u24, now_ms: i64) void {
+        const p_handle = self.hs_parsers.allocate(vless_proto.VlessRequestParser.init()) catch {
+            self.abortSession(w, slot, gen);
+            return;
+        };
+        self.hs_parser_slot[slot] = p_handle.slot;
+        self.hs_parser_gen[slot] = p_handle.gen;
+        w.setInterest(slot, gen, .client, .{ .read = true, .write = false });
+
+        if (self.opts.transport.type == .raw) {
+            self.states[slot] = .vless_request;
+            if (self.getSecurityLayer(slot) == .tls) {
+                self.readVlessRequest(w, slot, gen, false, now_ms);
+            }
+        } else {
+            self.states[slot] = .transport_handshake;
+            if (self.getSecurityLayer(slot) == .tls) {
+                self.driveTransportHandshake(w, slot, gen, false, now_ms);
+            }
+        }
+    }
+
+    fn driveTransportHandshake(self: *VlessServer, w: *Worker, slot: u32, gen: u24, eof_hint: bool, now_ms: i64) void {
+        const s = w.sessions.get(slot, gen) orelse return;
+        const layer = self.getSecurityLayer(slot);
+        const framing = self.getFraming(slot);
+        var buf: [2048]u8 = undefined;
+        var resp_tmp: [256]u8 = undefined;
+        var ed_tmp: [ws_mod.MAX_EARLY_DATA_LEN]u8 = undefined;
+
+        while (true) {
+            var n: usize = 0;
+            const r = layer.read(self.secPoolPtr(), s.client_fd, &buf) catch {
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            switch (r) {
+                .data => |len| n = len,
+                .eof => {
                     self.abortSession(w, slot, gen);
                     return;
-                };
-                self.hs_parser_slot[slot] = p_handle.slot;
-                self.hs_parser_gen[slot] = p_handle.gen;
-                self.states[slot] = .vless_request;
-                w.setInterest(slot, gen, .client, .{ .read = true, .write = false });
-                self.readVlessRequest(w, slot, gen, false, now_ms);
+                },
+                .want_read => {
+                    if (eof_hint) {
+                        self.abortSession(w, slot, gen);
+                        return;
+                    }
+                    w.setInterest(slot, gen, .client, .{ .read = true, .write = false });
+                    return;
+                },
+                .want_write => {
+                    w.setInterest(slot, gen, .client, .{ .read = false, .write = true });
+                    return;
+                },
+            }
+
+            const hs = w.handshakes.get(s.handshake_slot, s.handshake_gen) orelse {
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            switch (framing.feedHandshake(buf[0..n], self.opts.transport, &resp_tmp, &ed_tmp)) {
+                .need_more => continue,
+                .err => {
+                    self.abortSession(w, slot, gen);
+                    return;
+                },
+                .reject => |rej| {
+                    @memcpy(hs.reply_buf[0..rej.response_len], resp_tmp[0..rej.response_len]);
+                    hs.reply_len = @intCast(rej.response_len);
+                    hs.reply_offset = 0;
+                    self.states[slot] = .transport_reject;
+                    self.flushTransportReject(w, slot, gen);
+                    return;
+                },
+                .done => |d| {
+                    @memcpy(hs.reply_buf[0..d.response_len], resp_tmp[0..d.response_len]);
+                    hs.reply_len = @intCast(d.response_len);
+                    hs.reply_offset = 0;
+
+                    while (hs.reply_offset < hs.reply_len) {
+                        const wr = layer.write(self.secPoolPtr(), s.client_fd, hs.reply_buf[hs.reply_offset..hs.reply_len]) catch {
+                            self.abortSession(w, slot, gen);
+                            return;
+                        };
+                        switch (wr) {
+                            .written => |wn| hs.reply_offset += wn,
+                            .want_write => break,
+                            .want_read => break,
+                        }
+                    }
+
+                    if (d.early_data_len > 0) {
+                        if (self.feedVlessBytes(w, slot, gen, ed_tmp[0..d.early_data_len], now_ms)) |finished| {
+                            if (finished) return;
+                        } else {
+                            return;
+                        }
+                    }
+
+                    const leftover = buf[d.consumed..n];
+                    if (leftover.len > 0) {
+                        if (framing.* == .ws) {
+                            if (self.feedWsVlessBytes(w, slot, gen, leftover, now_ms)) |finished| {
+                                if (finished) return;
+                            } else {
+                                return;
+                            }
+                        } else {
+                            if (self.feedVlessBytes(w, slot, gen, leftover, now_ms)) |finished| {
+                                if (finished) return;
+                            } else {
+                                return;
+                            }
+                        }
+                    }
+
+                    if (hs.reply_offset < hs.reply_len) {
+                        self.states[slot] = .transport_101_flush;
+                        w.setInterest(slot, gen, .client, .{ .read = false, .write = true });
+                    } else {
+                        self.states[slot] = .vless_request;
+                        w.setInterest(slot, gen, .client, .{ .read = true, .write = false });
+                    }
+                    return;
+                },
+            }
+        }
+    }
+
+    fn flushTransport101(self: *VlessServer, w: *Worker, slot: u32, gen: u24, now_ms: i64) void {
+        const s = w.sessions.get(slot, gen) orelse return;
+        const hs = w.handshakes.get(s.handshake_slot, s.handshake_gen) orelse {
+            self.abortSession(w, slot, gen);
+            return;
+        };
+        const layer = self.getSecurityLayer(slot);
+        while (hs.reply_offset < hs.reply_len) {
+            const wr = layer.write(self.secPoolPtr(), s.client_fd, hs.reply_buf[hs.reply_offset..hs.reply_len]) catch {
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            switch (wr) {
+                .written => |wn| hs.reply_offset += wn,
+                .want_write => {
+                    w.setInterest(slot, gen, .client, .{ .read = false, .write = true });
+                    return;
+                },
+                .want_read => {
+                    w.setInterest(slot, gen, .client, .{ .read = true, .write = false });
+                    return;
+                },
+            }
+        }
+        self.states[slot] = .vless_request;
+        w.setInterest(slot, gen, .client, .{ .read = true, .write = false });
+        self.readVlessRequest(w, slot, gen, false, now_ms);
+    }
+
+    fn flushTransportReject(self: *VlessServer, w: *Worker, slot: u32, gen: u24) void {
+        const s = w.sessions.get(slot, gen) orelse return;
+        const hs = w.handshakes.get(s.handshake_slot, s.handshake_gen) orelse {
+            self.abortSession(w, slot, gen);
+            return;
+        };
+        const layer = self.getSecurityLayer(slot);
+        while (hs.reply_offset < hs.reply_len) {
+            const wr = layer.write(self.secPoolPtr(), s.client_fd, hs.reply_buf[hs.reply_offset..hs.reply_len]) catch {
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            switch (wr) {
+                .written => |wn| hs.reply_offset += wn,
+                .want_write => {
+                    w.setInterest(slot, gen, .client, .{ .read = false, .write = true });
+                    return;
+                },
+                .want_read => {
+                    w.setInterest(slot, gen, .client, .{ .read = true, .write = false });
+                    return;
+                },
+            }
+        }
+        self.abortSession(w, slot, gen);
+    }
+
+    fn feedVlessBytes(self: *VlessServer, w: *Worker, slot: u32, gen: u24, data: []const u8, now_ms: i64) ?bool {
+        const parser = self.hs_parsers.get(self.hs_parser_slot[slot], self.hs_parser_gen[slot]) orelse {
+            self.abortSession(w, slot, gen);
+            return null;
+        };
+        switch (parser.feed(data)) {
+            .need_more => return false,
+            .err => {
+                self.abortSession(w, slot, gen);
+                return null;
+            },
+            .done => |rd| {
+                if (!isAuthorizedUuid(self.users, rd.request.uuid)) {
+                    self.abortSession(w, slot, gen);
+                    return null;
+                }
+                self.hs_parsers.release(self.hs_parser_slot[slot], self.hs_parser_gen[slot]) catch {};
+                self.hs_parser_gen[slot] = 0;
+
+                const leftover = data[rd.consumed..];
+                if (!self.storePending(w, slot, gen, leftover)) {
+                    self.abortSession(w, slot, gen);
+                    return null;
+                }
+                self.handleVlessRequest(w, slot, gen, rd.request, now_ms);
+                return true;
             },
         }
+    }
+
+    fn feedWsVlessBytes(self: *VlessServer, w: *Worker, slot: u32, gen: u24, raw_in: []u8, now_ms: i64) ?bool {
+        const s = w.sessions.get(slot, gen) orelse return null;
+        const framing = self.getFraming(slot);
+        const layer = self.getSecurityLayer(slot);
+        var pong_buf: [ws_mod.MAX_HEADER_LEN + ws_mod.MAX_CONTROL_PAYLOAD]u8 = undefined;
+        var off: usize = 0;
+
+        while (off < raw_in.len) {
+            switch (framing.decodeRead(raw_in[off..], &pong_buf)) {
+                .need_more => |c| off += c,
+                .pong_ignored => |c| off += c,
+                .close => {
+                    self.abortSession(w, slot, gen);
+                    return null;
+                },
+                .err => {
+                    self.abortSession(w, slot, gen);
+                    return null;
+                },
+                .send_pong => |p| {
+                    off += p.consumed;
+                    _ = layer.write(self.secPoolPtr(), s.client_fd, p.frame) catch {};
+                },
+                .data => |d| {
+                    off += d.consumed;
+                    if (d.payload.len > 0) {
+                        if (self.feedVlessBytes(w, slot, gen, d.payload, now_ms)) |finished| {
+                            if (finished) {
+                                // Decode any remaining WS frames in raw_in[off..] into pending_buf.
+                                while (off < raw_in.len) {
+                                    switch (framing.decodeRead(raw_in[off..], &pong_buf)) {
+                                        .need_more => |c| off += c,
+                                        .pong_ignored => |c| off += c,
+                                        .send_pong => |p| {
+                                            off += p.consumed;
+                                            _ = layer.write(self.secPoolPtr(), s.client_fd, p.frame) catch {};
+                                        },
+                                        .data => |d2| {
+                                            off += d2.consumed;
+                                            if (!self.appendPending(w, slot, gen, d2.payload)) {
+                                                self.abortSession(w, slot, gen);
+                                                return null;
+                                            }
+                                        },
+                                        .close, .err => break,
+                                    }
+                                }
+                                return true;
+                            }
+                        } else {
+                            return null;
+                        }
+                    }
+                },
+            }
+        }
+        return false;
     }
 
     fn readVlessRequest(self: *VlessServer, w: *Worker, slot: u32, gen: u24, eof_hint: bool, now_ms: i64) void {
         const s = w.sessions.get(slot, gen) orelse return;
         const layer = self.getSecurityLayer(slot);
-        var buf: [1024]u8 = undefined;
+        const framing = self.getFraming(slot);
+        var buf: [2048]u8 = undefined;
 
         while (true) {
             const parser = self.hs_parsers.get(self.hs_parser_slot[slot], self.hs_parser_gen[slot]) orelse {
@@ -589,83 +935,44 @@ pub const VlessServer = struct {
                 return;
             };
 
-            var n: usize = 0;
-            if (layer == .tls) {
-                const r = layer.read(&self.sec_pool.?, s.client_fd, &buf) catch {
+            const r = layer.read(self.secPoolPtr(), s.client_fd, &buf) catch {
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            const n: usize = switch (r) {
+                .data => |len| len,
+                .eof => {
+                    _ = parser.feedEof();
                     self.abortSession(w, slot, gen);
                     return;
-                };
-                switch (r) {
-                    .data => |len| n = len,
-                    .eof => {
+                },
+                .want_read => {
+                    if (eof_hint) {
                         _ = parser.feedEof();
                         self.abortSession(w, slot, gen);
-                        return;
-                    },
-                    .want_read => {
+                    } else {
                         w.setInterest(slot, gen, .client, .{ .read = true, .write = false });
-                        return;
-                    },
-                    .want_write => {
-                        w.setInterest(slot, gen, .client, .{ .read = false, .write = true });
-                        return;
-                    },
+                    }
+                    return;
+                },
+                .want_write => {
+                    w.setInterest(slot, gen, .client, .{ .read = false, .write = true });
+                    return;
+                },
+            };
+
+            if (framing.* == .ws) {
+                if (self.feedWsVlessBytes(w, slot, gen, buf[0..n], now_ms)) |finished| {
+                    if (finished) return;
+                } else {
+                    return;
                 }
             } else {
-                const r = sys.readSocket(s.client_fd, &buf) catch {
-                    self.abortSession(w, slot, gen);
+                if (self.feedVlessBytes(w, slot, gen, buf[0..n], now_ms)) |finished| {
+                    if (finished) return;
+                } else {
                     return;
-                };
-                switch (r) {
-                    .Ok => |len| {
-                        if (len == 0) {
-                            _ = parser.feedEof();
-                            self.abortSession(w, slot, gen);
-                            return;
-                        }
-                        n = len;
-                    },
-                    .Eof => {
-                        _ = parser.feedEof();
-                        self.abortSession(w, slot, gen);
-                        return;
-                    },
-                    .WouldBlock => {
-                        if (eof_hint) {
-                            _ = parser.feedEof();
-                            self.abortSession(w, slot, gen);
-                        }
-                        return;
-                    },
-                    .Reset => {
-                        self.abortSession(w, slot, gen);
-                        return;
-                    },
                 }
-            }
-
-            switch (parser.feed(buf[0..n])) {
-                .need_more => continue,
-                .err => {
-                    self.abortSession(w, slot, gen);
-                    return;
-                },
-                .done => |rd| {
-                    if (!isAuthorizedUuid(self.users, rd.request.uuid)) {
-                        self.abortSession(w, slot, gen);
-                        return;
-                    }
-                    self.hs_parsers.release(self.hs_parser_slot[slot], self.hs_parser_gen[slot]) catch {};
-                    self.hs_parser_gen[slot] = 0;
-
-                    const leftover = buf[rd.consumed..n];
-                    if (!self.storePending(w, slot, gen, leftover)) {
-                        self.abortSession(w, slot, gen);
-                        return;
-                    }
-                    self.handleVlessRequest(w, slot, gen, rd.request, now_ms);
-                    return;
-                },
             }
         }
     }
@@ -804,14 +1111,19 @@ pub const VlessServer = struct {
     fn sendVlessResponse(self: *VlessServer, w: *Worker, slot: u32, gen: u24, now_ms: i64) void {
         const resp = vless_proto.encodeResponse();
         const layer = self.getSecurityLayer(slot);
-        if (layer == .plain) {
+        const s = w.sessions.get(slot, gen) orelse return;
+        const has_pending_101 = if (s.handshake_gen != 0) blk: {
+            const hs = w.handshakes.get(s.handshake_slot, s.handshake_gen);
+            break :blk if (hs) |h| h.reply_offset < h.reply_len else false;
+        } else false;
+
+        if (layer == .plain and self.opts.transport.type != .ws and !has_pending_101) {
             self.states[slot] = if (self.req_cmds[slot] == .udp) .relay_udp else .relay_plain_tcp;
             w.startReplyFlushWithHandler(slot, gen, &resp, now_ms, self);
             return;
         }
 
-        // TLS session: keep Worker phase as .handshake and route target_fd via .udp_assoc token.
-        const s = w.sessions.get(slot, gen) orelse return;
+        // Framed or TLS session: keep Worker phase as .handshake and route target_fd via .udp_assoc token.
         s.phase = .handshake;
         if (self.req_cmds[slot] == .tcp and s.target_fd != sys.invalid_fd) {
             w.poller.unregister(s.target_fd, s.target_interest);
@@ -826,6 +1138,15 @@ pub const VlessServer = struct {
             };
             s.target_interest = .{ .read = true };
         }
+        const framing = self.getFraming(slot);
+        const framed_resp = framing.encodeWrite(&resp, &self.resp_buf[slot]) catch {
+            self.abortSession(w, slot, gen);
+            return;
+        };
+        if (framing.* != .ws) {
+            @memcpy(self.resp_buf[slot][0..framed_resp.len], framed_resp);
+        }
+        self.resp_len[slot] = @intCast(framed_resp.len);
         self.resp_off[slot] = 0;
         self.states[slot] = .sending_response;
         self.flushTlsResponse(w, slot, gen, now_ms);
@@ -834,9 +1155,33 @@ pub const VlessServer = struct {
     fn flushTlsResponse(self: *VlessServer, w: *Worker, slot: u32, gen: u24, now_ms: i64) void {
         const s = w.sessions.get(slot, gen) orelse return;
         const layer = self.getSecurityLayer(slot);
-        const resp = vless_proto.encodeResponse();
-        while (self.resp_off[slot] < resp.len) {
-            const wr = layer.write(&self.sec_pool.?, s.client_fd, resp[self.resp_off[slot]..]) catch {
+        const pool = self.secPoolPtr();
+
+        if (s.handshake_gen != 0) {
+            if (w.handshakes.get(s.handshake_slot, s.handshake_gen)) |hs| {
+                while (hs.reply_offset < hs.reply_len) {
+                    const wr = layer.write(pool, s.client_fd, hs.reply_buf[hs.reply_offset..hs.reply_len]) catch {
+                        self.abortSession(w, slot, gen);
+                        return;
+                    };
+                    switch (wr) {
+                        .written => |n| hs.reply_offset += n,
+                        .want_write => {
+                            w.setInterest(slot, gen, .client, .{ .read = false, .write = true });
+                            return;
+                        },
+                        .want_read => {
+                            w.setInterest(slot, gen, .client, .{ .read = true, .write = false });
+                            return;
+                        },
+                    }
+                }
+            }
+        }
+
+        const rlen = self.resp_len[slot];
+        while (self.resp_off[slot] < rlen) {
+            const wr = layer.write(pool, s.client_fd, self.resp_buf[slot][self.resp_off[slot]..rlen]) catch {
                 self.abortSession(w, slot, gen);
                 return;
             };
@@ -872,7 +1217,7 @@ pub const VlessServer = struct {
             return;
         }
 
-        self.states[slot] = .relay_tls_tcp;
+        self.states[slot] = .relay_framed_tcp;
         w.setInterest(slot, gen, .client, .{ .read = true, .write = false });
         if (plen > 0) {
             const buf_handle = w.pool.acquire() orelse {
@@ -900,7 +1245,8 @@ pub const VlessServer = struct {
     ) void {
         const s = w.sessions.get(slot, gen) orelse return;
         const layer = self.getSecurityLayer(slot);
-        const pool = &self.sec_pool.?;
+        const pool = self.secPoolPtr();
+        const framing = self.getFraming(slot);
 
         if (ev.readable or ev.eof) {
             while (s.lifecycle.canReadSource(.client_to_target)) {
@@ -912,17 +1258,83 @@ pub const VlessServer = struct {
                 };
                 switch (r) {
                     .data => |n| {
-                        const act = s.lifecycle.onDataRead(.client_to_target, handle, n) catch {
+                        if (framing.* != .ws) {
+                            const act = s.lifecycle.onDataRead(.client_to_target, handle, n) catch {
+                                w.pool.release(handle) catch {};
+                                self.abortSession(w, slot, gen);
+                                return;
+                            };
+                            if (act.unregister_source_read) {
+                                w.setInterest(slot, gen, .client, .{ .read = false, .write = s.client_interest.write });
+                            }
+                            const out = duplex_pump.pumpWrite(sys, s.target_fd, .client_to_target, &s.lifecycle, &w.pool);
+                            self.applyTlsTargetWriteOutcome(w, slot, gen, out, now_ms);
+                        } else {
+                            var pong_buf: [ws_mod.MAX_HEADER_LEN + ws_mod.MAX_CONTROL_PAYLOAD]u8 = undefined;
+                            const raw_slice = w.pool.slice(handle)[0..n];
+                            var off: usize = 0;
+                            var client_eof = false;
+                            while (off < n) {
+                                switch (framing.decodeRead(raw_slice[off..], &pong_buf)) {
+                                    .need_more => |c| off += c,
+                                    .pong_ignored => |c| off += c,
+                                    .send_pong => |p| {
+                                        off += p.consumed;
+                                        _ = layer.write(pool, s.client_fd, p.frame) catch {};
+                                    },
+                                    .close => |c| {
+                                        off += c;
+                                        client_eof = true;
+                                        break;
+                                    },
+                                    .err => {
+                                        w.pool.release(handle) catch {};
+                                        self.abortSession(w, slot, gen);
+                                        return;
+                                    },
+                                    .data => |d| {
+                                        off += d.consumed;
+                                        if (d.payload.len > 0) {
+                                            const h2 = w.pool.acquire() orelse {
+                                                w.pool.release(handle) catch {};
+                                                self.abortSession(w, slot, gen);
+                                                return;
+                                            };
+                                            @memcpy(w.pool.slice(h2)[0..d.payload.len], d.payload);
+                                            const act = s.lifecycle.onDataRead(.client_to_target, h2, d.payload.len) catch {
+                                                w.pool.release(h2) catch {};
+                                                w.pool.release(handle) catch {};
+                                                self.abortSession(w, slot, gen);
+                                                return;
+                                            };
+                                            if (act.unregister_source_read) {
+                                                w.setInterest(slot, gen, .client, .{ .read = false, .write = s.client_interest.write });
+                                            }
+                                            const out = duplex_pump.pumpWrite(sys, s.target_fd, .client_to_target, &s.lifecycle, &w.pool);
+                                            self.applyTlsTargetWriteOutcome(w, slot, gen, out, now_ms);
+                                            if (w.sessions.get(slot, gen) == null or self.states[slot] != .relay_framed_tcp) {
+                                                w.pool.release(handle) catch {};
+                                                return;
+                                            }
+                                        }
+                                    },
+                                }
+                            }
                             w.pool.release(handle) catch {};
-                            self.abortSession(w, slot, gen);
-                            return;
-                        };
-                        if (act.unregister_source_read) {
-                            w.setInterest(slot, gen, .client, .{ .read = false, .write = s.client_interest.write });
+                            if (client_eof) {
+                                const eof_act = s.lifecycle.onSourceEof(.client_to_target, now_ms);
+                                if (eof_act.shutdown_dest_write and s.target_fd != sys.invalid_fd) {
+                                    sys.shutdownWrite(s.target_fd);
+                                }
+                                if (eof_act.session_terminated) {
+                                    self.beginTlsClose(w, slot, gen, now_ms);
+                                    return;
+                                }
+                                w.setInterest(slot, gen, .client, .{ .read = false, .write = s.client_interest.write });
+                                break;
+                            }
                         }
-                        const out = duplex_pump.pumpWrite(sys, s.target_fd, .client_to_target, &s.lifecycle, &w.pool);
-                        self.applyTlsTargetWriteOutcome(w, slot, gen, out, now_ms);
-                        if (w.sessions.get(slot, gen) == null or self.states[slot] != .relay_tls_tcp) return;
+                        if (w.sessions.get(slot, gen) == null or self.states[slot] != .relay_framed_tcp) return;
                     },
                     .eof => {
                         w.pool.release(handle) catch {};
@@ -950,7 +1362,7 @@ pub const VlessServer = struct {
             }
         }
 
-        if (w.sessions.get(slot, gen) == null or self.states[slot] != .relay_tls_tcp) return;
+        if (w.sessions.get(slot, gen) == null or self.states[slot] != .relay_framed_tcp) return;
         if (ev.writable) {
             self.flushTlsTargetToClient(w, slot, gen, now_ms);
         }
@@ -1032,7 +1444,7 @@ pub const VlessServer = struct {
             }
         }
 
-        if (w.sessions.get(slot, gen) == null or self.states[slot] != .relay_tls_tcp) return;
+        if (w.sessions.get(slot, gen) == null or self.states[slot] != .relay_framed_tcp) return;
         if (ev.writable) {
             const out = duplex_pump.pumpWrite(sys, s.target_fd, .client_to_target, &s.lifecycle, &w.pool);
             self.applyTlsTargetWriteOutcome(w, slot, gen, out, now_ms);
@@ -1042,11 +1454,42 @@ pub const VlessServer = struct {
     fn flushTlsTargetToClient(self: *VlessServer, w: *Worker, slot: u32, gen: u24, now_ms: i64) void {
         const s = w.sessions.get(slot, gen) orelse return;
         const layer = self.getSecurityLayer(slot);
-        const pool = &self.sec_pool.?;
+        const pool = self.secPoolPtr();
+        const is_ws = self.opts.transport.type == .ws;
         const d_idx = @backingInt(tcp_lifecycle.Direction.target_to_client);
 
         while (s.lifecycle.queues[d_idx].peek(&w.pool)) |slice| {
-            const wr = layer.write(pool, s.client_fd, slice) catch {
+            if (is_ws) {
+                if (self.ws_tx_rem[slot] == 0) {
+                    const hlen = ws_mod.encodeFrameHeader(&self.ws_tx_hdr[slot], true, .binary, slice.len, null) catch {
+                        self.abortSession(w, slot, gen);
+                        return;
+                    };
+                    self.ws_tx_hdr_len[slot] = @intCast(hlen);
+                    self.ws_tx_hdr_off[slot] = 0;
+                    self.ws_tx_rem[slot] = @intCast(slice.len);
+                }
+                while (self.ws_tx_hdr_off[slot] < self.ws_tx_hdr_len[slot]) {
+                    const wr = layer.write(pool, s.client_fd, self.ws_tx_hdr[slot][self.ws_tx_hdr_off[slot]..self.ws_tx_hdr_len[slot]]) catch {
+                        self.abortSession(w, slot, gen);
+                        return;
+                    };
+                    switch (wr) {
+                        .written => |n| self.ws_tx_hdr_off[slot] += @intCast(n),
+                        .want_write => {
+                            w.setInterest(slot, gen, .client, .{ .read = s.client_interest.read, .write = true });
+                            return;
+                        },
+                        .want_read => {
+                            w.setInterest(slot, gen, .client, .{ .read = true, .write = s.client_interest.write });
+                            return;
+                        },
+                    }
+                }
+            }
+
+            const to_write = if (is_ws) slice[0..@min(slice.len, self.ws_tx_rem[slot])] else slice;
+            const wr = layer.write(pool, s.client_fd, to_write) catch {
                 self.abortSession(w, slot, gen);
                 return;
             };
@@ -1056,6 +1499,7 @@ pub const VlessServer = struct {
                         self.abortSession(w, slot, gen);
                         return;
                     }
+                    if (is_ws) self.ws_tx_rem[slot] -= @intCast(n);
                     const res = s.lifecycle.onDestWrite(.target_to_client, n) catch {
                         self.abortSession(w, slot, gen);
                         return;
@@ -1359,6 +1803,17 @@ pub const VlessServer = struct {
         hs.pending_len = @intCast(data.len);
         return true;
     }
+
+    fn appendPending(self: *VlessServer, w: *Worker, slot: u32, gen: u24, data: []const u8) bool {
+        _ = self;
+        if (data.len == 0) return true;
+        const s = w.sessions.get(slot, gen) orelse return false;
+        const hs = w.handshakes.get(s.handshake_slot, s.handshake_gen) orelse return false;
+        if (hs.pending_len + data.len > hs.pending_buf.len) return false;
+        @memcpy(hs.pending_buf[hs.pending_len .. hs.pending_len + data.len], data);
+        hs.pending_len += @intCast(data.len);
+        return true;
+    }
 };
 
 fn isAuthorizedUuid(users: []const [16]u8, candidate: [16]u8) bool {
@@ -1373,6 +1828,8 @@ pub const OutboundState = enum {
     idle,
     connecting,
     tls_handshake,
+    transport_handshake_send,
+    transport_handshake_recv,
     sending_req,
     reading_resp,
     ready,
@@ -1380,17 +1837,31 @@ pub const OutboundState = enum {
     closed,
 };
 
-/// Non-blocking VLESS v0 outbound connection state machine (Raw TCP or TLS).
+/// Non-blocking VLESS v0 outbound connection state machine (Raw, HTTPUpgrade, WS; Plain or TLS).
 pub const VlessOutboundConn = struct {
     fd: sys.Fd = sys.invalid_fd,
     interest: poller_mod.Interest = .{},
     sec: SecurityLayer = .plain,
+    framing: framing_mod.TransportFraming = .raw,
+    transport_opts: framing_mod.TransportOptions = .{},
     state: OutboundState = .idle,
-    req_buf: [vless_proto.MAX_REQUEST_LEN]u8 = undefined,
+    hs_buf: [1024]u8 = undefined,
+    hs_len: usize = 0,
+    hs_off: usize = 0,
+    req_buf: [vless_proto.MAX_REQUEST_LEN + ws_mod.MAX_HEADER_LEN]u8 = undefined,
     req_len: usize = 0,
     req_off: usize = 0,
     resp_buf: [2]u8 = undefined,
     resp_len: usize = 0,
+    pending_buf: [4096]u8 = undefined,
+    pending_off: usize = 0,
+    pending_len: usize = 0,
+    ws_tx_hdr: [ws_mod.MAX_HEADER_LEN]u8 = undefined,
+    ws_tx_hdr_len: u8 = 0,
+    ws_tx_hdr_off: u8 = 0,
+    ws_tx_mask: [4]u8 = .{ 0, 0, 0, 0 },
+    ws_tx_mask_off: u2 = 0,
+    ws_tx_rem: usize = 0,
 
     pub fn startConnect(
         self: *VlessOutboundConn,
@@ -1402,14 +1873,50 @@ pub const VlessOutboundConn = struct {
         opts: VlessOutboundOptions,
     ) !void {
         const srv_info = l4_tcp.endpointToSockAddr(opts.server_addr) orelse return VlessAdapterError.InvalidServerAddress;
-        const req_slice = try vless_proto.encodeRequest(&self.req_buf, .{
+        self.transport_opts = opts.transport;
+        self.framing = framing_mod.TransportFraming.init(.client, opts.transport);
+        self.hs_len = 0;
+        self.hs_off = 0;
+        self.pending_off = 0;
+        self.pending_len = 0;
+        self.ws_tx_hdr_len = 0;
+        self.ws_tx_hdr_off = 0;
+        self.ws_tx_rem = 0;
+
+        var raw_req: [vless_proto.MAX_REQUEST_LEN]u8 = undefined;
+        const req_slice = try vless_proto.encodeRequest(&raw_req, .{
             .uuid = opts.uuid,
             .command = cmd,
             .endpoint = target_ep,
         });
-        self.req_len = req_slice.len;
-        self.req_off = 0;
+
+        var early_data: []const u8 = &.{};
+        if (opts.transport.type == .ws and opts.transport.max_early_data > 0 and req_slice.len <= opts.transport.max_early_data) {
+            early_data = req_slice;
+            self.req_len = 0;
+            self.req_off = 0;
+        } else if (opts.transport.type == .ws) {
+            const framed = try self.framing.encodeWrite(req_slice, &self.req_buf);
+            self.req_len = framed.len;
+            self.req_off = 0;
+        } else {
+            @memcpy(self.req_buf[0..req_slice.len], req_slice);
+            self.req_len = req_slice.len;
+            self.req_off = 0;
+        }
         self.resp_len = 0;
+
+        if (opts.transport.type != .raw) {
+            var eff_opts = opts.transport;
+            if (eff_opts.host == null) {
+                eff_opts.host = opts.tls.sni orelse switch (opts.server_addr.addr) {
+                    .domain => |d| d.slice(),
+                    else => "localhost",
+                };
+            }
+            const hs_slice = try self.framing.buildClientHandshake(eff_opts, early_data, &self.hs_buf);
+            self.hs_len = hs_slice.len;
+        }
 
         const fd = try sys.createNonBlockingTcpSocket(srv_info.family);
         errdefer sys.closeSocket(fd);
@@ -1461,6 +1968,14 @@ pub const VlessOutboundConn = struct {
                 try self.driveTlsHandshake(pool, poller, token);
                 return self.state;
             },
+            .transport_handshake_send => {
+                try self.driveTransportSend(pool, poller, token);
+                return self.state;
+            },
+            .transport_handshake_recv => {
+                try self.driveTransportRecv(pool, poller, token);
+                return self.state;
+            },
             .sending_req => {
                 try self.driveSendReq(pool, poller, token);
                 return self.state;
@@ -1478,17 +1993,120 @@ pub const VlessOutboundConn = struct {
     }
 
     pub fn read(self: *VlessOutboundConn, pool: ?*SecurityPool, out: []u8) !security.ReadStep {
-        return switch (self.sec) {
-            .plain, .bypass_direct => self.sec.read(undefined, self.fd, out),
-            .tls => self.sec.read(pool.?, self.fd, out),
-        };
+        const p: *SecurityPool = if (self.sec == .tls) pool.? else undefined;
+        if (self.framing != .ws) {
+            if (self.pending_off < self.pending_len) {
+                const avail = self.pending_len - self.pending_off;
+                const take = @min(out.len, avail);
+                @memcpy(out[0..take], self.pending_buf[self.pending_off .. self.pending_off + take]);
+                self.pending_off += take;
+                if (self.pending_off == self.pending_len) {
+                    self.pending_off = 0;
+                    self.pending_len = 0;
+                }
+                return .{ .data = take };
+            }
+            return self.sec.read(p, self.fd, out);
+        }
+
+        while (true) {
+            if (self.pending_off < self.pending_len) {
+                const avail = self.pending_len - self.pending_off;
+                const slice_len = @min(avail, out.len);
+                var pong_buf: [ws_mod.MAX_HEADER_LEN + ws_mod.MAX_CONTROL_PAYLOAD]u8 = undefined;
+                switch (self.framing.decodeRead(self.pending_buf[self.pending_off .. self.pending_off + slice_len], &pong_buf)) {
+                    .need_more => |c| {
+                        self.pending_off += c;
+                        if (self.pending_off < self.pending_len) {
+                            const rem = self.pending_len - self.pending_off;
+                            std.mem.copyForwards(u8, self.pending_buf[0..rem], self.pending_buf[self.pending_off..self.pending_len]);
+                            self.pending_off = 0;
+                            self.pending_len = rem;
+                        } else {
+                            self.pending_off = 0;
+                            self.pending_len = 0;
+                        }
+                    },
+                    .pong_ignored => |c| self.pending_off += c,
+                    .send_pong => |pong| {
+                        self.pending_off += pong.consumed;
+                        _ = self.sec.write(p, self.fd, pong.frame) catch {};
+                    },
+                    .close => |c| {
+                        self.pending_off += c;
+                        return .eof;
+                    },
+                    .err => return error.InvalidWsFrame,
+                    .data => |d| {
+                        self.pending_off += d.consumed;
+                        if (self.pending_off == self.pending_len) {
+                            self.pending_off = 0;
+                            self.pending_len = 0;
+                        }
+                        if (d.payload.len > 0) {
+                            @memcpy(out[0..d.payload.len], d.payload);
+                            return .{ .data = d.payload.len };
+                        }
+                    },
+                }
+                continue;
+            }
+
+            const rr = try self.sec.read(p, self.fd, &self.pending_buf);
+            switch (rr) {
+                .data => |n| {
+                    self.pending_off = 0;
+                    self.pending_len = n;
+                },
+                .eof => return .eof,
+                .want_read => return .want_read,
+                .want_write => return .want_write,
+            }
+        }
     }
 
     pub fn write(self: *VlessOutboundConn, pool: ?*SecurityPool, data: []const u8) !security.WriteStep {
-        return switch (self.sec) {
-            .plain, .bypass_direct => self.sec.write(undefined, self.fd, data),
-            .tls => self.sec.write(pool.?, self.fd, data),
-        };
+        const p: *SecurityPool = if (self.sec == .tls) pool.? else undefined;
+        if (self.framing != .ws) {
+            return self.sec.write(p, self.fd, data);
+        }
+        if (data.len == 0) return .{ .written = 0 };
+
+        if (self.ws_tx_rem == 0) {
+            const chunk_len = @min(data.len, 16384);
+            ws_mod.fillRandom(&self.ws_tx_mask);
+            const hlen = try ws_mod.encodeFrameHeader(&self.ws_tx_hdr, true, .binary, chunk_len, self.ws_tx_mask);
+            self.ws_tx_hdr_len = @intCast(hlen);
+            self.ws_tx_hdr_off = 0;
+            self.ws_tx_mask_off = 0;
+            self.ws_tx_rem = chunk_len;
+        }
+
+        while (self.ws_tx_hdr_off < self.ws_tx_hdr_len) {
+            const wr = try self.sec.write(p, self.fd, self.ws_tx_hdr[self.ws_tx_hdr_off..self.ws_tx_hdr_len]);
+            switch (wr) {
+                .written => |n| self.ws_tx_hdr_off += @intCast(n),
+                .want_read => return .want_read,
+                .want_write => return .want_write,
+            }
+        }
+
+        const take = @min(data.len, self.ws_tx_rem);
+        var masked: [4096]u8 = undefined;
+        const c = @min(take, masked.len);
+        @memcpy(masked[0..c], data[0..c]);
+        ws_mod.applyMask(masked[0..c], self.ws_tx_mask, self.ws_tx_mask_off);
+
+        const wr = try self.sec.write(p, self.fd, masked[0..c]);
+        switch (wr) {
+            .written => |n| {
+                self.ws_tx_mask_off +%= @truncate(n & 3);
+                self.ws_tx_rem -= n;
+                return .{ .written = n };
+            },
+            .want_read => return .want_read,
+            .want_write => return .want_write,
+        }
     }
 
     pub fn stepClose(
@@ -1552,8 +2170,13 @@ pub const VlessOutboundConn = struct {
             try self.driveTlsHandshake(pool, poller, token);
         } else {
             self.sec = .plain;
-            self.state = .sending_req;
-            try self.driveSendReq(pool, poller, token);
+            if (self.framing != .raw) {
+                self.state = .transport_handshake_send;
+                try self.driveTransportSend(pool, poller, token);
+            } else {
+                self.state = .sending_req;
+                try self.driveSendReq(pool, poller, token);
+            }
         }
     }
 
@@ -1568,9 +2191,84 @@ pub const VlessOutboundConn = struct {
             .want_read => try self.setInterest(poller, token, .{ .read = true, .write = false }),
             .want_write => try self.setInterest(poller, token, .{ .read = false, .write = true }),
             .complete => {
-                self.state = .sending_req;
-                try self.driveSendReq(pool, poller, token);
+                if (self.framing != .raw) {
+                    self.state = .transport_handshake_send;
+                    try self.driveTransportSend(pool, poller, token);
+                } else {
+                    self.state = .sending_req;
+                    try self.driveSendReq(pool, poller, token);
+                }
             },
+        }
+    }
+
+    fn driveTransportSend(
+        self: *VlessOutboundConn,
+        pool: ?*SecurityPool,
+        poller: *poller_mod.Poller,
+        token: poller_mod.EventToken,
+    ) !void {
+        const p: *SecurityPool = if (self.sec == .tls) pool.? else undefined;
+        while (self.hs_off < self.hs_len) {
+            const wr = try self.sec.write(p, self.fd, self.hs_buf[self.hs_off..self.hs_len]);
+            switch (wr) {
+                .written => |n| {
+                    if (n == 0) return error.BrokenPipe;
+                    self.hs_off += n;
+                },
+                .want_write => {
+                    try self.setInterest(poller, token, .{ .read = false, .write = true });
+                    return;
+                },
+                .want_read => {
+                    try self.setInterest(poller, token, .{ .read = true, .write = false });
+                    return;
+                },
+            }
+        }
+        self.state = .transport_handshake_recv;
+        try self.driveTransportRecv(pool, poller, token);
+    }
+
+    fn driveTransportRecv(
+        self: *VlessOutboundConn,
+        pool: ?*SecurityPool,
+        poller: *poller_mod.Poller,
+        token: poller_mod.EventToken,
+    ) !void {
+        const p: *SecurityPool = if (self.sec == .tls) pool.? else undefined;
+        var buf: [2048]u8 = undefined;
+        while (true) {
+            const rr = try self.sec.read(p, self.fd, &buf);
+            switch (rr) {
+                .data => |n| {
+                    switch (self.framing.feedHandshake(buf[0..n], self.transport_opts, &.{}, null)) {
+                        .need_more => continue,
+                        .err => return error.TransportHandshakeFailed,
+                        .reject => return error.TransportHandshakeFailed,
+                        .done => |d| {
+                            const leftover = buf[d.consumed..n];
+                            if (leftover.len > 0) {
+                                @memcpy(self.pending_buf[0..leftover.len], leftover);
+                                self.pending_off = 0;
+                                self.pending_len = leftover.len;
+                            }
+                            self.state = .sending_req;
+                            try self.driveSendReq(pool, poller, token);
+                            return;
+                        },
+                    }
+                },
+                .eof => return error.UnexpectedEof,
+                .want_read => {
+                    try self.setInterest(poller, token, .{ .read = true, .write = false });
+                    return;
+                },
+                .want_write => {
+                    try self.setInterest(poller, token, .{ .read = false, .write = true });
+                    return;
+                },
+            }
         }
     }
 
@@ -1580,8 +2278,9 @@ pub const VlessOutboundConn = struct {
         poller: *poller_mod.Poller,
         token: poller_mod.EventToken,
     ) !void {
+        const p: *SecurityPool = if (self.sec == .tls) pool.? else undefined;
         while (self.req_off < self.req_len) {
-            const wr = try self.write(pool, self.req_buf[self.req_off..self.req_len]);
+            const wr = try self.sec.write(p, self.fd, self.req_buf[self.req_off..self.req_len]);
             switch (wr) {
                 .written => |n| {
                     if (n == 0) return error.BrokenPipe;
