@@ -35,6 +35,11 @@ pub const routing = struct {
     pub const router = @import("routing/router.zig");
 };
 
+pub const security = struct {
+    pub const pool = @import("security/pool.zig");
+    pub const layer = @import("security/layer.zig");
+};
+
 pub const sys = platform.sys;
 pub const Address = core.address.Address;
 pub const Endpoint = core.address.Endpoint;
@@ -70,6 +75,10 @@ pub const OutboundAction = routing.router.OutboundAction;
 pub const Ipv4Cidr = routing.router.Ipv4Cidr;
 pub const Ipv6Cidr = routing.router.Ipv6Cidr;
 
+pub const SecurityPool = security.pool.SecurityPool;
+pub const TlsSlotHandle = security.pool.TlsSlotHandle;
+pub const SecurityLayer = security.layer.SecurityLayer;
+
 test {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(platform);
@@ -92,4 +101,7 @@ test {
     std.testing.refAllDecls(protocol.socks5_udp);
     std.testing.refAllDecls(routing);
     std.testing.refAllDecls(routing.router);
+    std.testing.refAllDecls(security);
+    std.testing.refAllDecls(security.pool);
+    std.testing.refAllDecls(security.layer);
 }

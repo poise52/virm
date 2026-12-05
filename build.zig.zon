@@ -3,7 +3,12 @@
     .version = "0.0.0",
     .fingerprint = 0x61cd6624d8804cf, // Stable package identity; preserve across releases.
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    .dependencies = .{
+        .mbedtls = .{
+            .url = "https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v3.6.3.tar.gz",
+            .hash = "N-V-__8AACnmvQJzDPkm90q6UVe0xMJc5umMwFGs9OEOJkuX",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",

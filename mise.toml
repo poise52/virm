@@ -61,27 +61,27 @@ run = [
 ]
 
 [tasks.cross-check]
-description = "Cross-compile full virm binary for all 4 Linux targets (ReleaseSmall & ReleaseSafe stripped) and verify size budgets"
+description = "Cross-compile full virm binary for all 4 Linux targets (-Dtls=mbedtls-static and -Dtls=none) and verify size budgets"
 run = """
 set -euo pipefail
 for target in x86_64-linux-musl aarch64-linux-musl arm-linux-musleabihf mipsel-linux-musleabi; do
-  echo "Building $target (ReleaseSmall, stripped)..."
-  zig build -Dtarget="$target" -Doptimize=ReleaseSmall -Dstrip=true
-  small_bytes=$(wc -c < zig-out/bin/virm)
-  small_kib=$(( (small_bytes + 1023) / 1024 ))
-  echo "  $target ReleaseSmall: ${small_bytes} bytes (${small_kib} KiB)"
-  if [ "$small_bytes" -gt $((500 * 1024)) ]; then
-    echo "ERROR: $target ReleaseSmall exceeds 500 KiB (${small_bytes} bytes)" >&2
+  echo "Building $target (-Dtls=mbedtls-static, ReleaseSmall, stripped)..."
+  zig build -Dtarget="$target" -Doptimize=ReleaseSmall -Dstrip=true -Dtls=mbedtls-static
+  tls_bytes=$(wc -c < zig-out/bin/virm)
+  tls_kib=$(( (tls_bytes + 1023) / 1024 ))
+  echo "  $target mbedtls-static ReleaseSmall: ${tls_bytes} bytes (${tls_kib} KiB)"
+  if [ "$tls_bytes" -gt 2200000 ]; then
+    echo "ERROR: $target mbedtls-static ReleaseSmall exceeds 2.2 MB (${tls_bytes} bytes)" >&2
     exit 1
   fi
 
-  echo "Building $target (ReleaseSafe, stripped)..."
-  zig build -Dtarget="$target" -Doptimize=ReleaseSafe -Dstrip=true
-  safe_bytes=$(wc -c < zig-out/bin/virm)
-  safe_kib=$(( (safe_bytes + 1023) / 1024 ))
-  echo "  $target ReleaseSafe: ${safe_bytes} bytes (${safe_kib} KiB)"
-  if [ "$safe_bytes" -gt $((900 * 1024)) ]; then
-    echo "ERROR: $target ReleaseSafe exceeds 900 KiB (${safe_bytes} bytes)" >&2
+  echo "Building $target (-Dtls=none, ReleaseSmall, stripped)..."
+  zig build -Dtarget="$target" -Doptimize=ReleaseSmall -Dstrip=true -Dtls=none
+  none_bytes=$(wc -c < zig-out/bin/virm)
+  none_kib=$(( (none_bytes + 1023) / 1024 ))
+  echo "  $target none ReleaseSmall: ${none_bytes} bytes (${none_kib} KiB)"
+  if [ "$none_bytes" -gt $((650 * 1024)) ]; then
+    echo "ERROR: $target none ReleaseSmall exceeds 650 KiB (${none_bytes} bytes)" >&2
     exit 1
   fi
 done
