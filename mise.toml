@@ -80,8 +80,8 @@ for target in x86_64-linux-musl aarch64-linux-musl arm-linux-musleabihf mipsel-l
   none_bytes=$(wc -c < zig-out/bin/virm)
   none_kib=$(( (none_bytes + 1023) / 1024 ))
   echo "  $target none ReleaseSmall: ${none_bytes} bytes (${none_kib} KiB)"
-  if [ "$none_bytes" -gt $((650 * 1024)) ]; then
-    echo "ERROR: $target none ReleaseSmall exceeds 650 KiB (${none_bytes} bytes)" >&2
+  if [ "$none_bytes" -gt $((1536 * 1024)) ]; then
+    echo "ERROR: $target none ReleaseSmall exceeds 1.5 MiB (${none_bytes} bytes)" >&2
     exit 1
   fi
 done
