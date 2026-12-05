@@ -2,24 +2,36 @@ const std = @import("std");
 
 /// Darwin platform types and definitions from libSystem / POSIX.
 pub const fd_t = std.c.fd_t;
+pub const invalid_fd: fd_t = -1;
 pub const socklen_t = std.c.socklen_t;
 pub const sockaddr = std.c.sockaddr;
 pub const sockaddr_in = std.posix.sockaddr.in;
+pub const sockaddr_in6 = std.c.sockaddr.in6;
+pub const sockaddr_un = std.c.sockaddr.un;
+pub const sockaddr_storage = std.c.sockaddr.storage;
 pub const timespec = std.c.timespec;
 pub const Kevent = std.c.Kevent;
 
 // Socket domains and types
 pub const AF_INET: c_int = 2;
+pub const AF_INET6: c_int = std.c.AF.INET6;
+pub const AF_UNIX: c_int = std.c.AF.UNIX;
 pub const SOCK_STREAM: c_int = 1;
+pub const SOCK_DGRAM: c_int = std.c.SOCK.DGRAM;
 pub const IPPROTO_TCP: c_int = 6;
+pub const IPPROTO_UDP: c_int = std.c.IPPROTO.UDP;
 
 // Socket options (Darwin specific constants)
 pub const SOL_SOCKET: c_int = 0xffff;
 pub const SO_REUSEADDR: c_int = 0x0004;
+pub const SO_REUSEPORT: c_int = std.c.SO.REUSEPORT;
 pub const SO_ERROR: c_int = 0x1007;
 pub const SO_NOSIGPIPE: c_int = 0x1022;
 pub const SO_SNDBUF: c_int = 0x1001;
 pub const SO_RCVBUF: c_int = 0x1002;
+pub const IPPROTO_IP: c_int = 0;
+pub const TCP_NODELAY: c_int = std.c.TCP.NODELAY;
+pub const MSG_TRUNC: u32 = std.c.MSG.TRUNC;
 
 // File control flags
 pub const F_GETFL: c_int = 3;
@@ -60,6 +72,9 @@ pub const shutdown = std.c.shutdown;
 pub const close = std.c.close;
 pub const fcntl = std.c.fcntl;
 pub const kqueue = std.c.kqueue;
+pub const pipe = std.c.pipe;
+pub const recvmsg = std.c.recvmsg;
+pub const sendto = std.c.sendto;
 
 pub extern "c" fn kevent(
     kq: c_int,
@@ -86,7 +101,15 @@ pub const PlatformError = error{
     AddressInUse,
     ConnectionReset,
     TimedOut,
+    InvalidAddress,
+    Unsupported,
     Unexpected,
+};
+
+pub const AddressFamily = enum {
+    ipv4,
+    ipv6,
+    unix,
 };
 
 pub const AcceptResult = union(enum) {
@@ -115,6 +138,73 @@ pub const WriteResult = union(enum) {
     WouldBlock: void,
     BrokenPipe: void,
     Reset: void,
+};
+
+pub const RecvFromRawResult = union(enum) {
+    Ok: usize,
+    WouldBlock: void,
+    Truncated: void,
+};
+
+pub const AcceptRawResult = union(enum) {
+    Ok: fd_t,
+    WouldBlock: void,
+    Aborted: void,
+};
+
+/// Self-pipe wakeup mechanism for waking kqueue on macOS.
+pub const WakeupFd = struct {
+    read_fd: fd_t,
+    write_fd: fd_t,
+
+    pub fn init() PlatformError!WakeupFd {
+        var fds: [2]fd_t = undefined;
+        if (pipe(&fds) < 0) return PlatformError.SocketCreationFailed;
+        errdefer {
+            closeSocket(fds[0]);
+            closeSocket(fds[1]);
+        }
+        try setNonBlocking(fds[0]);
+        try setCloseOnExec(fds[0]);
+        try setNonBlocking(fds[1]);
+        try setCloseOnExec(fds[1]);
+        return .{ .read_fd = fds[0], .write_fd = fds[1] };
+    }
+
+    pub fn deinit(self: *WakeupFd) void {
+        if (self.read_fd != invalid_fd) {
+            closeSocket(self.read_fd);
+            self.read_fd = invalid_fd;
+        }
+        if (self.write_fd != invalid_fd) {
+            closeSocket(self.write_fd);
+            self.write_fd = invalid_fd;
+        }
+    }
+
+    pub fn fd(self: *const WakeupFd) fd_t {
+        return self.read_fd;
+    }
+
+    pub fn notify(self: *const WakeupFd) PlatformError!void {
+        const byte = [1]u8{1};
+        const res = try writeSocket(self.write_fd, &byte);
+        switch (res) {
+            .Ok, .WouldBlock => {},
+            .BrokenPipe, .Reset => return PlatformError.Unexpected,
+        }
+    }
+
+    pub fn drain(self: *const WakeupFd) void {
+        var buf: [64]u8 = undefined;
+        while (true) {
+            const res = readSocket(self.read_fd, &buf) catch return;
+            switch (res) {
+                .Ok => |n| if (n < buf.len) return,
+                .WouldBlock, .Eof, .Reset => return,
+            }
+        }
+    }
 };
 
 /// Sets O_NONBLOCK on the given file descriptor using fcntl.
@@ -149,9 +239,76 @@ pub fn setReuseAddress(fd: fd_t) PlatformError!void {
     if (rc < 0) return PlatformError.SetSockOptFailed;
 }
 
-/// Creates a TCP socket pre-configured with O_NONBLOCK, FD_CLOEXEC, and SO_NOSIGPIPE.
+/// Sets SO_REUSEPORT on the socket.
+pub fn setReusePort(fd: fd_t) PlatformError!void {
+    const one: c_int = 1;
+    const rc = setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, @sizeOf(c_int));
+    if (rc < 0) return PlatformError.SetSockOptFailed;
+}
+
+/// Enables or disables TCP_NODELAY on a TCP socket.
+pub fn setTcpNoDelay(fd: fd_t, enabled: bool) PlatformError!void {
+    const val: c_int = if (enabled) 1 else 0;
+    const rc = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &val, @sizeOf(c_int));
+    if (rc < 0) return PlatformError.SetSockOptFailed;
+}
+
+/// Routing mark is Linux-specific (SO_MARK); unsupported on macOS.
+pub fn setMark(_: fd_t, _: u32) PlatformError!void {
+    return PlatformError.Unsupported;
+}
+
+/// Interface binding via SO_BINDTODEVICE is Linux-specific; unsupported on macOS.
+pub fn setBindToDevice(_: fd_t, _: []const u8) PlatformError!void {
+    return PlatformError.Unsupported;
+}
+
+/// Creates a TCP socket for the specified address family with O_NONBLOCK, FD_CLOEXEC, and SO_NOSIGPIPE.
+pub fn createNonBlockingTcpSocketFamily(family: AddressFamily) PlatformError!fd_t {
+    const domain: c_uint = switch (family) {
+        .ipv4 => AF_INET,
+        .ipv6 => AF_INET6,
+        .unix => return PlatformError.InvalidAddress,
+    };
+    const raw_fd = socket(domain, SOCK_STREAM, IPPROTO_TCP);
+    if (raw_fd < 0) return PlatformError.SocketCreationFailed;
+    const fd: fd_t = @intCast(raw_fd);
+    errdefer closeSocket(fd);
+
+    try setNonBlocking(fd);
+    try setCloseOnExec(fd);
+    try setNoSigPipe(fd);
+
+    return fd;
+}
+
+/// Creates an IPv4 TCP socket pre-configured with O_NONBLOCK, FD_CLOEXEC, and SO_NOSIGPIPE.
 pub fn createNonBlockingTcpSocket() PlatformError!fd_t {
-    const raw_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    return createNonBlockingTcpSocketFamily(.ipv4);
+}
+
+/// Creates a UDP socket for the specified address family with O_NONBLOCK, FD_CLOEXEC, and SO_NOSIGPIPE.
+pub fn createNonBlockingUdpSocket(family: AddressFamily) PlatformError!fd_t {
+    const domain: c_uint = switch (family) {
+        .ipv4 => AF_INET,
+        .ipv6 => AF_INET6,
+        .unix => return PlatformError.InvalidAddress,
+    };
+    const raw_fd = socket(domain, SOCK_DGRAM, IPPROTO_UDP);
+    if (raw_fd < 0) return PlatformError.SocketCreationFailed;
+    const fd: fd_t = @intCast(raw_fd);
+    errdefer closeSocket(fd);
+
+    try setNonBlocking(fd);
+    try setCloseOnExec(fd);
+    try setNoSigPipe(fd);
+
+    return fd;
+}
+
+/// Creates a Unix domain stream socket with O_NONBLOCK, FD_CLOEXEC, and SO_NOSIGPIPE.
+pub fn createNonBlockingUnixSocket() PlatformError!fd_t {
+    const raw_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (raw_fd < 0) return PlatformError.SocketCreationFailed;
     const fd: fd_t = @intCast(raw_fd);
     errdefer closeSocket(fd);
@@ -328,6 +485,136 @@ pub fn sleepMs(ms: u32) void {
         .nsec = @intCast((ms % 1000) * 1_000_000),
     };
     _ = std.c.nanosleep(&req, null);
+}
+
+/// Accepts a connection on a nonblocking listening socket into a generic sockaddr_storage.
+pub fn acceptNonBlockingRaw(
+    listener_fd: fd_t,
+    storage_out: *sockaddr_storage,
+    len_out: *socklen_t,
+) PlatformError!AcceptRawResult {
+    len_out.* = @sizeOf(sockaddr_storage);
+    const rc = accept(listener_fd, @ptrCast(storage_out), len_out);
+    if (rc < 0) {
+        const errno = getErrno();
+        if (errno == @backingInt(std.posix.E.AGAIN) or errno == @backingInt(std.posix.E.INTR)) {
+            return .WouldBlock;
+        }
+        if (errno == @backingInt(std.posix.E.CONNABORTED)) {
+            return .Aborted;
+        }
+        return PlatformError.Unexpected;
+    }
+
+    const client_fd: fd_t = @intCast(rc);
+    errdefer closeSocket(client_fd);
+
+    try setNonBlocking(client_fd);
+    try setCloseOnExec(client_fd);
+    try setNoSigPipe(client_fd);
+
+    return .{ .Ok = client_fd };
+}
+
+/// Initiates an asynchronous nonblocking connection using a generic sockaddr pointer.
+pub fn connectNonBlockingRaw(fd: fd_t, addr: *const sockaddr, len: socklen_t) PlatformError!ConnectResult {
+    const rc = connect(fd, addr, len);
+    if (rc == 0) return .Connected;
+
+    const errno = getErrno();
+    if (errno == @backingInt(std.posix.E.INPROGRESS) or
+        errno == @backingInt(std.posix.E.AGAIN) or
+        errno == @backingInt(std.posix.E.INTR))
+    {
+        return .InProgress;
+    }
+
+    return switch (errno) {
+        @backingInt(std.posix.E.CONNREFUSED) => PlatformError.ConnectionRefused,
+        @backingInt(std.posix.E.NETUNREACH) => PlatformError.NetworkUnreachable,
+        @backingInt(std.posix.E.HOSTUNREACH) => PlatformError.HostUnreachable,
+        @backingInt(std.posix.E.ADDRINUSE) => PlatformError.AddressInUse,
+        @backingInt(std.posix.E.TIMEDOUT) => PlatformError.TimedOut,
+        else => PlatformError.Unexpected,
+    };
+}
+
+/// Binds a socket to the given address.
+pub fn bindSocket(fd: fd_t, addr: *const sockaddr, len: socklen_t) PlatformError!void {
+    if (bind(fd, addr, len) < 0) {
+        return switch (getErrno()) {
+            @backingInt(std.posix.E.ADDRINUSE) => PlatformError.AddressInUse,
+            else => PlatformError.BindFailed,
+        };
+    }
+}
+
+/// Marks a socket as passive listening with the given backlog.
+pub fn listenSocket(fd: fd_t, backlog: u31) PlatformError!void {
+    if (listen(fd, @intCast(backlog)) < 0) {
+        return PlatformError.ListenFailed;
+    }
+}
+
+/// Queries the local bound address of a socket into a generic sockaddr_storage.
+pub fn getLocalAddrRaw(fd: fd_t, storage_out: *sockaddr_storage, len_out: *socklen_t) PlatformError!void {
+    len_out.* = @sizeOf(sockaddr_storage);
+    if (getsockname(fd, @ptrCast(storage_out), len_out) < 0) {
+        return PlatformError.Unexpected;
+    }
+}
+
+/// Receives a datagram using recvmsg and checks MSG_TRUNC to detect truncated packets.
+pub fn recvFromRaw(
+    fd: fd_t,
+    buf: []u8,
+    storage_out: *sockaddr_storage,
+    len_out: *socklen_t,
+) PlatformError!RecvFromRawResult {
+    var iov = [1]std.posix.iovec{.{
+        .base = buf.ptr,
+        .len = buf.len,
+    }};
+    var msg: std.c.msghdr = .{
+        .name = @ptrCast(storage_out),
+        .namelen = @sizeOf(sockaddr_storage),
+        .iov = &iov,
+        .iovlen = 1,
+        .control = null,
+        .controllen = 0,
+        .flags = 0,
+    };
+
+    while (true) {
+        const rc = recvmsg(fd, &msg, 0);
+        if (rc >= 0) {
+            if ((msg.flags & MSG_TRUNC) != 0) {
+                return .Truncated;
+            }
+            len_out.* = msg.namelen;
+            return .{ .Ok = @intCast(rc) };
+        }
+        const errno = getErrno();
+        if (errno == @backingInt(std.posix.E.INTR)) continue;
+        if (errno == @backingInt(std.posix.E.AGAIN)) return .WouldBlock;
+        return PlatformError.Unexpected;
+    }
+}
+
+/// Sends a datagram to the specified destination address.
+pub fn sendTo(fd: fd_t, data: []const u8, addr: *const sockaddr, len: socklen_t) PlatformError!WriteResult {
+    while (true) {
+        const rc = sendto(fd, data.ptr, data.len, 0, addr, len);
+        if (rc >= 0) {
+            return .{ .Ok = @intCast(rc) };
+        }
+        const errno = getErrno();
+        if (errno == @backingInt(std.posix.E.INTR)) continue;
+        if (errno == @backingInt(std.posix.E.AGAIN)) return .WouldBlock;
+        if (errno == @backingInt(std.posix.E.PIPE)) return .BrokenPipe;
+        if (errno == @backingInt(std.posix.E.CONNRESET)) return .Reset;
+        return PlatformError.Unexpected;
+    }
 }
 
 /// Returns current monotonic timestamp in milliseconds.

@@ -5,45 +5,90 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Strip debug symbols");
 
-    if (target.result.os.tag != .macos) {
-        std.log.err("Virm currently requires the macOS kqueue backend; requested OS: {s}", .{@tagName(target.result.os.tag)});
+    const os_tag = target.result.os.tag;
+    if (os_tag != .macos and os_tag != .linux) {
+        std.log.err("Virm supports macOS and Linux targets only; requested OS: {s}", .{@tagName(os_tag)});
         std.process.exit(1);
     }
 
-    const core_module = b.addModule("virm", .{
-        .root_source_file = b.path("src/root.zig"),
+    const link_libc = (os_tag == .macos);
+
+    const sys_module = b.createModule(.{
+        .root_source_file = b.path("src/platform/sys.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
-        .link_libc = true,
+        .link_libc = link_libc,
     });
-    const cli_module = b.createModule(.{
-        .root_source_file = b.path("src/main.zig"),
+    const address_module = b.createModule(.{
+        .root_source_file = b.path("src/core/address.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
-        .imports = &.{.{ .name = "virm", .module = core_module }},
+        .link_libc = link_libc,
+    });
+    const config_module = b.createModule(.{
+        .root_source_file = b.path("src/core/config.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = link_libc,
     });
 
-    const exe = b.addExecutable(.{
-        .name = "virm",
-        .root_module = cli_module,
-    });
-    b.installArtifact(exe);
+    const sys_tests = b.addTest(.{ .root_module = sys_module });
+    const address_tests = b.addTest(.{ .root_module = address_module });
+    const config_tests = b.addTest(.{ .root_module = config_module });
 
-    const run_cmd = b.addRunArtifact(exe);
-    run_cmd.step.dependOn(b.getInstallStep());
-    run_cmd.addPassthruArgs();
+    const linux_core_check = b.step(
+        "linux-core-check",
+        "Compile platform/sys, core/address, and core/config tests for the target",
+    );
+    linux_core_check.dependOn(&sys_tests.step);
+    linux_core_check.dependOn(&address_tests.step);
+    linux_core_check.dependOn(&config_tests.step);
 
-    const run_step = b.step("run", "Run the SOCKS5 proxy server");
-    run_step.dependOn(&run_cmd.step);
+    const test_step = b.step("test", "Run unit and integration tests");
+    const run_sys_tests = b.addRunArtifact(sys_tests);
+    const run_address_tests = b.addRunArtifact(address_tests);
+    const run_config_tests = b.addRunArtifact(config_tests);
+    test_step.dependOn(&run_sys_tests.step);
+    test_step.dependOn(&run_address_tests.step);
+    test_step.dependOn(&run_config_tests.step);
 
-    const core_tests = b.addTest(.{ .root_module = core_module });
-    const cli_tests = b.addTest(.{ .root_module = cli_module });
-    const run_core_tests = b.addRunArtifact(core_tests);
-    const run_cli_tests = b.addRunArtifact(cli_tests);
+    if (os_tag == .macos) {
+        const core_module = b.addModule("virm", .{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+            .link_libc = link_libc,
+        });
+        const cli_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+            .imports = &.{.{ .name = "virm", .module = core_module }},
+        });
 
-    const test_step = b.step("test", "Run core and CLI tests");
-    test_step.dependOn(&run_core_tests.step);
-    test_step.dependOn(&run_cli_tests.step);
+        const exe = b.addExecutable(.{
+            .name = "virm",
+            .root_module = cli_module,
+        });
+        b.installArtifact(exe);
+
+        const run_cmd = b.addRunArtifact(exe);
+        run_cmd.step.dependOn(b.getInstallStep());
+        run_cmd.addPassthruArgs();
+
+        const run_step = b.step("run", "Run the SOCKS5 proxy server");
+        run_step.dependOn(&run_cmd.step);
+
+        const core_tests = b.addTest(.{ .root_module = core_module });
+        const cli_tests = b.addTest(.{ .root_module = cli_module });
+        const run_core_tests = b.addRunArtifact(core_tests);
+        const run_cli_tests = b.addRunArtifact(cli_tests);
+        test_step.dependOn(&run_core_tests.step);
+        test_step.dependOn(&run_cli_tests.step);
+    }
 }

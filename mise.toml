@@ -59,3 +59,12 @@ run = [
   { task = "test-safe" },
   { task = "build-safe" },
 ]
+
+[tasks.cross-check]
+description = "Cross-compile platform and core modules for all 4 Linux targets (pure Zig, no libc)"
+run = """
+for target in x86_64-linux-musl aarch64-linux-musl arm-linux-musleabihf mipsel-linux-musleabi; do
+  echo "Checking $target..."
+  zig build linux-core-check -Dtarget="$target" -Doptimize=ReleaseSafe
+done
+"""
