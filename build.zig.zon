@@ -2,7 +2,7 @@
     .name = .virm,
     .version = "0.0.0",
     .fingerprint = 0x61cd6624d8804cf, // Stable package identity; preserve across releases.
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{
         "build.zig",

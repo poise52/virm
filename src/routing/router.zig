@@ -291,7 +291,7 @@ test "router: IPv4 CIDR matching" {
 }
 
 test "router: IPv6 CIDR matching" {
-    var prefix: [16]u8 = [_]u8{0} ** 16;
+    var prefix: [16]u8 = @splat(0);
     prefix[0] = 0x20;
     prefix[1] = 0x01;
     prefix[2] = 0x0D;

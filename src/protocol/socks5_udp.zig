@@ -80,7 +80,7 @@ pub fn parse(datagram: []const u8) UdpCodecError!UdpParseResult {
     // 4. Parse address type and endpoint
     const atyp = datagram[3];
     switch (atyp) {
-        @intFromEnum(AddressType.ipv4) => {
+        @backingInt(AddressType.ipv4) => {
             if (datagram.len < 10) return error.TruncatedHeader;
             var ip: [4]u8 = undefined;
             @memcpy(&ip, datagram[4..8]);
@@ -93,7 +93,7 @@ pub fn parse(datagram: []const u8) UdpCodecError!UdpParseResult {
                 },
             };
         },
-        @intFromEnum(AddressType.ipv6) => {
+        @backingInt(AddressType.ipv6) => {
             if (datagram.len < 22) return error.TruncatedHeader;
             var ip: [16]u8 = undefined;
             @memcpy(&ip, datagram[4..20]);
@@ -106,7 +106,7 @@ pub fn parse(datagram: []const u8) UdpCodecError!UdpParseResult {
                 },
             };
         },
-        @intFromEnum(AddressType.domain) => {
+        @backingInt(AddressType.domain) => {
             if (datagram.len < 5) return error.TruncatedHeader;
             const dlen: usize = datagram[4];
             if (dlen == 0) return error.InvalidDomainLength;
@@ -148,17 +148,17 @@ pub fn encode(endpoint: TargetEndpoint, payload: []const u8, frag: u8, out: []u8
 
     switch (endpoint.address) {
         .ipv4 => |ip| {
-            out[3] = @intFromEnum(AddressType.ipv4);
+            out[3] = @backingInt(AddressType.ipv4);
             @memcpy(out[4..8], &ip);
             std.mem.writeInt(u16, out[8..10][0..2], endpoint.port, .big);
         },
         .ipv6 => |ip| {
-            out[3] = @intFromEnum(AddressType.ipv6);
+            out[3] = @backingInt(AddressType.ipv6);
             @memcpy(out[4..20], &ip);
             std.mem.writeInt(u16, out[20..22][0..2], endpoint.port, .big);
         },
         .domain => |d| {
-            out[3] = @intFromEnum(AddressType.domain);
+            out[3] = @backingInt(AddressType.domain);
             out[4] = d.len;
             const dlen: usize = d.len;
             @memcpy(out[5 .. 5 + dlen], d.slice());
@@ -283,7 +283,7 @@ test "socks5_udp: wire fixtures for IPv4, IPv6, and Domain" {
     const parsed_ipv6 = try parse(&wire_ipv6);
     switch (parsed_ipv6) {
         .packet => |p| {
-            var expected_ip = [_]u8{0} ** 16;
+            var expected_ip: [16]u8 = @splat(0);
             expected_ip[15] = 1;
             try std.testing.expectEqual(TargetEndpoint.initIpv6(expected_ip, 53), p.endpoint);
             try std.testing.expectEqual(@as(usize, 0), p.payload.len);
@@ -470,7 +470,7 @@ test "socks5_udp: address ownership is independent of input buffer mutation" {
 test "socks5_udp: review probe - every short output size preserves bytes for all address types" {
     const endpoints = [_]TargetEndpoint{
         TargetEndpoint.initIpv4([_]u8{ 127, 0, 0, 1 }, 0x1234),
-        TargetEndpoint.initIpv6([_]u8{0xab} ** 16, 0x1234),
+        TargetEndpoint.initIpv6(@splat(0xab), 0x1234),
         try TargetEndpoint.initDomain("one.example", 0x1234),
     };
     var out: [100]u8 = undefined;

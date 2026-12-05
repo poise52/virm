@@ -80,7 +80,7 @@ pub const TcpLifecycle = struct {
     /// Returns false if session is inactive, stream is not streaming, or the queue cannot accept read.
     pub fn canReadSource(self: *const TcpLifecycle, dir: Direction) bool {
         if (self.session_status != .active) return false;
-        const d_idx = @intFromEnum(dir);
+        const d_idx = @backingInt(dir);
         if (self.stream_state[d_idx] != .streaming) return false;
         return self.queues[d_idx].canAcceptRead();
     }
@@ -88,7 +88,7 @@ pub const TcpLifecycle = struct {
     /// Checks whether the destination socket for `dir` has pending data to write.
     pub fn canWriteDest(self: *const TcpLifecycle, dir: Direction) bool {
         if (self.session_status != .active) return false;
-        const d_idx = @intFromEnum(dir);
+        const d_idx = @backingInt(dir);
         if (self.stream_state[d_idx] == .half_closed) return false;
         return !self.queues[d_idx].isEmpty();
     }
@@ -101,7 +101,7 @@ pub const TcpLifecycle = struct {
             return TcpLifecycleError.SessionNotActive;
         }
 
-        const d_idx = @intFromEnum(dir);
+        const d_idx = @backingInt(dir);
         if (self.stream_state[d_idx] != .streaming) {
             return TcpLifecycleError.StreamNotStreaming;
         }
@@ -127,7 +127,7 @@ pub const TcpLifecycle = struct {
     /// If queue is empty, immediately transitions to half_closed and issues SHUT_WR.
     /// If queue has pending data, transitions to draining and sets a deadline timer.
     pub fn onSourceEof(self: *TcpLifecycle, dir: Direction, now_ms: i64) LifecycleAction {
-        const d_idx = @intFromEnum(dir);
+        const d_idx = @backingInt(dir);
         var action = LifecycleAction{
             .unregister_source_read = true,
         };
@@ -141,7 +141,7 @@ pub const TcpLifecycle = struct {
             action.shutdown_dest_write = true;
             action.unregister_dest_write = true;
 
-            const opp_idx = @intFromEnum(dir.opposite());
+            const opp_idx = @backingInt(dir.opposite());
             if (self.stream_state[opp_idx] == .half_closed) {
                 self.session_status = .terminated;
                 action.session_terminated = true;
@@ -158,7 +158,7 @@ pub const TcpLifecycle = struct {
     /// Processes bytes written to the destination socket for direction `dir`.
     /// Returns any fully drained buffer so the caller can return it to WorkerBufferPool.
     pub fn onDestWrite(self: *TcpLifecycle, dir: Direction, bytes_written: usize) !WriteResult {
-        const d_idx = @intFromEnum(dir);
+        const d_idx = @backingInt(dir);
         const consumed_buf = try self.queues[d_idx].consume(bytes_written);
 
         var action = LifecycleAction{};
@@ -175,7 +175,7 @@ pub const TcpLifecycle = struct {
                 self.drain_deadline_ms[d_idx] = null;
                 action.shutdown_dest_write = true;
 
-                const opp_idx = @intFromEnum(dir.opposite());
+                const opp_idx = @backingInt(dir.opposite());
                 if (self.stream_state[opp_idx] == .half_closed) {
                     self.session_status = .terminated;
                     action.session_terminated = true;
@@ -199,7 +199,7 @@ pub const TcpLifecycle = struct {
         now_ms: i64,
         pool: *WorkerBufferPool,
     ) buffer_pool.BufferPoolError!bool {
-        const d_idx = @intFromEnum(dir);
+        const d_idx = @backingInt(dir);
         if (self.stream_state[d_idx] == .draining) {
             if (self.drain_deadline_ms[d_idx]) |deadline| {
                 if (now_ms >= deadline) {
@@ -250,7 +250,7 @@ test "TcpLifecycle client-first EOF allows full server response and symmetric cl
     const eof_act0 = lifecycle.onSourceEof(.client_to_target, 1000);
     try std.testing.expect(eof_act0.unregister_source_read);
     try std.testing.expect(eof_act0.register_dest_write);
-    try std.testing.expectEqual(StreamState.draining, lifecycle.stream_state[@intFromEnum(Direction.client_to_target)]);
+    try std.testing.expectEqual(StreamState.draining, lifecycle.stream_state[@backingInt(Direction.client_to_target)]);
 
     // READ on client is NEVER resumed after EOF
     try std.testing.expect(!lifecycle.canReadSource(.client_to_target));
@@ -264,7 +264,7 @@ test "TcpLifecycle client-first EOF allows full server response and symmetric cl
     // 3. Drain client request to target
     const wr0 = try lifecycle.onDestWrite(.client_to_target, 5);
     try std.testing.expect(wr0.action.shutdown_dest_write);
-    try std.testing.expectEqual(StreamState.half_closed, lifecycle.stream_state[@intFromEnum(Direction.client_to_target)]);
+    try std.testing.expectEqual(StreamState.half_closed, lifecycle.stream_state[@backingInt(Direction.client_to_target)]);
     try pool.release(wr0.consumed_buf.?);
 
     // Session is NOT terminated yet because server hasn't sent its response EOF!
@@ -278,7 +278,7 @@ test "TcpLifecycle client-first EOF allows full server response and symmetric cl
     const eof_act1 = lifecycle.onSourceEof(.target_to_client, 1050);
     try std.testing.expect(eof_act1.shutdown_dest_write);
     try std.testing.expect(eof_act1.session_terminated);
-    try std.testing.expectEqual(StreamState.half_closed, lifecycle.stream_state[@intFromEnum(Direction.target_to_client)]);
+    try std.testing.expectEqual(StreamState.half_closed, lifecycle.stream_state[@backingInt(Direction.target_to_client)]);
     try std.testing.expect(lifecycle.isTerminated());
 }
 
@@ -298,18 +298,18 @@ test "TcpLifecycle server-first EOF allows full client drain without tail loss" 
     const eof_server = lifecycle.onSourceEof(.target_to_client, 2000);
     try std.testing.expect(eof_server.unregister_source_read);
     try std.testing.expect(eof_server.register_dest_write);
-    try std.testing.expectEqual(StreamState.draining, lifecycle.stream_state[@intFromEnum(Direction.target_to_client)]);
+    try std.testing.expectEqual(StreamState.draining, lifecycle.stream_state[@backingInt(Direction.target_to_client)]);
 
     // Slow client reads 4 bytes partially (short write)
     const wr_part = try lifecycle.onDestWrite(.target_to_client, 4);
     try std.testing.expect(wr_part.consumed_buf == null); // buffer not freed yet
-    try std.testing.expectEqual(StreamState.draining, lifecycle.stream_state[@intFromEnum(Direction.target_to_client)]);
+    try std.testing.expectEqual(StreamState.draining, lifecycle.stream_state[@backingInt(Direction.target_to_client)]);
     try std.testing.expect(!lifecycle.isTerminated());
 
     // Slow client finishes remaining 8 bytes
     const wr_done = try lifecycle.onDestWrite(.target_to_client, 8);
     try std.testing.expect(wr_done.action.shutdown_dest_write);
-    try std.testing.expectEqual(StreamState.half_closed, lifecycle.stream_state[@intFromEnum(Direction.target_to_client)]);
+    try std.testing.expectEqual(StreamState.half_closed, lifecycle.stream_state[@backingInt(Direction.target_to_client)]);
     try pool.release(wr_done.consumed_buf.?);
 
     // Client sends its EOF
@@ -407,7 +407,7 @@ test "TcpLifecycle late onDataRead after EOF returns error.StreamNotStreaming an
 
     // 2. Client EOF arrives -> stream transitions to draining
     _ = lifecycle.onSourceEof(.client_to_target, 1000);
-    try std.testing.expectEqual(StreamState.draining, lifecycle.stream_state[@intFromEnum(Direction.client_to_target)]);
+    try std.testing.expectEqual(StreamState.draining, lifecycle.stream_state[@backingInt(Direction.client_to_target)]);
 
     // 3. Spurious late read arriving after EOF must be rejected with typed error (no panic)
     const b_late = pool.acquire().?;
@@ -421,7 +421,7 @@ test "TcpLifecycle late onDataRead after EOF returns error.StreamNotStreaming an
     const wr = try lifecycle.onDestWrite(.client_to_target, 10);
     try pool.release(wr.consumed_buf.?);
 
-    try std.testing.expectEqual(StreamState.half_closed, lifecycle.stream_state[@intFromEnum(Direction.client_to_target)]);
+    try std.testing.expectEqual(StreamState.half_closed, lifecycle.stream_state[@backingInt(Direction.client_to_target)]);
     try std.testing.expectEqual(@as(usize, 4), pool.available());
 }
 

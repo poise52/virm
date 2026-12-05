@@ -172,13 +172,13 @@ pub fn acceptNonBlocking(listener_fd: fd_t) PlatformError!AcceptResult {
     const rc = accept(listener_fd, @ptrCast(&raw_addr), &addr_len);
     if (rc < 0) {
         const errno = getErrno();
-        if (errno == @intFromEnum(std.posix.E.AGAIN)) {
+        if (errno == @backingInt(std.posix.E.AGAIN)) {
             return .WouldBlock;
         }
-        if (errno == @intFromEnum(std.posix.E.INTR)) {
+        if (errno == @backingInt(std.posix.E.INTR)) {
             return .WouldBlock;
         }
-        if (errno == @intFromEnum(std.posix.E.CONNABORTED)) {
+        if (errno == @backingInt(std.posix.E.CONNABORTED)) {
             return .Aborted;
         }
         return PlatformError.Unexpected;
@@ -205,19 +205,19 @@ pub fn connectNonBlocking(fd: fd_t, addr: sockaddr_in) PlatformError!ConnectResu
     if (rc == 0) return .Connected;
 
     const errno = getErrno();
-    if (errno == @intFromEnum(std.posix.E.INPROGRESS) or
-        errno == @intFromEnum(std.posix.E.AGAIN) or
-        errno == @intFromEnum(std.posix.E.INTR))
+    if (errno == @backingInt(std.posix.E.INPROGRESS) or
+        errno == @backingInt(std.posix.E.AGAIN) or
+        errno == @backingInt(std.posix.E.INTR))
     {
         return .InProgress;
     }
 
     return switch (errno) {
-        @intFromEnum(std.posix.E.CONNREFUSED) => PlatformError.ConnectionRefused,
-        @intFromEnum(std.posix.E.NETUNREACH) => PlatformError.NetworkUnreachable,
-        @intFromEnum(std.posix.E.HOSTUNREACH) => PlatformError.HostUnreachable,
-        @intFromEnum(std.posix.E.ADDRINUSE) => PlatformError.AddressInUse,
-        @intFromEnum(std.posix.E.TIMEDOUT) => PlatformError.TimedOut,
+        @backingInt(std.posix.E.CONNREFUSED) => PlatformError.ConnectionRefused,
+        @backingInt(std.posix.E.NETUNREACH) => PlatformError.NetworkUnreachable,
+        @backingInt(std.posix.E.HOSTUNREACH) => PlatformError.HostUnreachable,
+        @backingInt(std.posix.E.ADDRINUSE) => PlatformError.AddressInUse,
+        @backingInt(std.posix.E.TIMEDOUT) => PlatformError.TimedOut,
         else => PlatformError.Unexpected,
     };
 }
@@ -241,11 +241,11 @@ pub fn checkSocketConnected(fd: fd_t) PlatformError!bool {
     if (err == 0) return true;
 
     return switch (err) {
-        @intFromEnum(std.posix.E.CONNREFUSED) => PlatformError.ConnectionRefused,
-        @intFromEnum(std.posix.E.NETUNREACH) => PlatformError.NetworkUnreachable,
-        @intFromEnum(std.posix.E.HOSTUNREACH) => PlatformError.HostUnreachable,
-        @intFromEnum(std.posix.E.TIMEDOUT) => PlatformError.TimedOut,
-        @intFromEnum(std.posix.E.CONNRESET) => PlatformError.ConnectionReset,
+        @backingInt(std.posix.E.CONNREFUSED) => PlatformError.ConnectionRefused,
+        @backingInt(std.posix.E.NETUNREACH) => PlatformError.NetworkUnreachable,
+        @backingInt(std.posix.E.HOSTUNREACH) => PlatformError.HostUnreachable,
+        @backingInt(std.posix.E.TIMEDOUT) => PlatformError.TimedOut,
+        @backingInt(std.posix.E.CONNRESET) => PlatformError.ConnectionReset,
         else => PlatformError.Unexpected,
     };
 }
@@ -260,14 +260,14 @@ pub fn readSocket(fd: fd_t, buf: []u8) PlatformError!ReadResult {
             return .Eof;
         } else {
             const errno = getErrno();
-            if (errno == @intFromEnum(std.posix.E.INTR)) {
+            if (errno == @backingInt(std.posix.E.INTR)) {
                 continue;
             }
-            if (errno == @intFromEnum(std.posix.E.AGAIN)) {
+            if (errno == @backingInt(std.posix.E.AGAIN)) {
                 return .WouldBlock;
             }
-            if (errno == @intFromEnum(std.posix.E.CONNRESET) or
-                errno == @intFromEnum(std.posix.E.PIPE))
+            if (errno == @backingInt(std.posix.E.CONNRESET) or
+                errno == @backingInt(std.posix.E.PIPE))
             {
                 return .Reset;
             }
@@ -286,16 +286,16 @@ pub fn writeSocket(fd: fd_t, data: []const u8) PlatformError!WriteResult {
             return .{ .Ok = 0 };
         } else {
             const errno = getErrno();
-            if (errno == @intFromEnum(std.posix.E.INTR)) {
+            if (errno == @backingInt(std.posix.E.INTR)) {
                 continue;
             }
-            if (errno == @intFromEnum(std.posix.E.AGAIN)) {
+            if (errno == @backingInt(std.posix.E.AGAIN)) {
                 return .WouldBlock;
             }
-            if (errno == @intFromEnum(std.posix.E.PIPE)) {
+            if (errno == @backingInt(std.posix.E.PIPE)) {
                 return .BrokenPipe;
             }
-            if (errno == @intFromEnum(std.posix.E.CONNRESET)) {
+            if (errno == @backingInt(std.posix.E.CONNRESET)) {
                 return .Reset;
             }
             return PlatformError.Unexpected;

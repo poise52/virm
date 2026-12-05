@@ -209,7 +209,7 @@ pub fn parseGreeting(data: []const u8) GreetingParseResult {
     const methods = data[2..required_len];
     var has_no_auth = false;
     for (methods) |m| {
-        if (m == @intFromEnum(AuthMethod.no_auth)) {
+        if (m == @backingInt(AuthMethod.no_auth)) {
             has_no_auth = true;
             break;
         }
@@ -244,16 +244,16 @@ pub fn expectedRequestLen(slice: []const u8) ?usize {
     if (slice[0] != SOCKS5_VERSION) return 1;
     if (slice.len < 2) return null;
     const cmd = slice[1];
-    if (cmd != @intFromEnum(Command.connect) and cmd != @intFromEnum(Command.udp_associate)) return 2;
+    if (cmd != @backingInt(Command.connect) and cmd != @backingInt(Command.udp_associate)) return 2;
     if (slice.len < 3) return null;
     if (slice[2] != 0x00) return 3;
     if (slice.len < 4) return null;
 
     const atyp = slice[3];
     switch (atyp) {
-        @intFromEnum(AddressType.ipv4) => return 4 + 4 + 2,
-        @intFromEnum(AddressType.ipv6) => return 4 + 16 + 2,
-        @intFromEnum(AddressType.domain) => {
+        @backingInt(AddressType.ipv4) => return 4 + 4 + 2,
+        @backingInt(AddressType.ipv6) => return 4 + 16 + 2,
+        @backingInt(AddressType.domain) => {
             if (slice.len < 5) return null;
             const dlen = slice[4];
             if (dlen == 0) return 5;
@@ -272,8 +272,8 @@ pub fn parseRequest(data: []const u8) RequestParseResult {
     if (data.len < 2) return .{ .need_more = 1 };
     const raw_cmd = data[1];
     const cmd: Command = switch (raw_cmd) {
-        @intFromEnum(Command.connect) => .connect,
-        @intFromEnum(Command.udp_associate) => .udp_associate,
+        @backingInt(Command.connect) => .connect,
+        @backingInt(Command.udp_associate) => .udp_associate,
         else => {
             return .{ .err = .{ .code = .unsupported_command, .reply_code = .command_not_supported, .consumed = 2 } };
         },
@@ -286,7 +286,7 @@ pub fn parseRequest(data: []const u8) RequestParseResult {
 
     const raw_atyp = data[3];
     switch (raw_atyp) {
-        @intFromEnum(AddressType.ipv4) => {
+        @backingInt(AddressType.ipv4) => {
             const required_len = 4 + 4 + 2;
             if (data.len < required_len) return .{ .need_more = required_len - data.len };
             var ip: [4]u8 = undefined;
@@ -302,7 +302,7 @@ pub fn parseRequest(data: []const u8) RequestParseResult {
                 },
             };
         },
-        @intFromEnum(AddressType.ipv6) => {
+        @backingInt(AddressType.ipv6) => {
             const required_len = 4 + 16 + 2;
             if (data.len < required_len) return .{ .need_more = required_len - data.len };
             var ip: [16]u8 = undefined;
@@ -318,7 +318,7 @@ pub fn parseRequest(data: []const u8) RequestParseResult {
                 },
             };
         },
-        @intFromEnum(AddressType.domain) => {
+        @backingInt(AddressType.domain) => {
             if (data.len < 5) return .{ .need_more = 5 - data.len };
             const dlen = data[4];
             if (dlen == 0) {
@@ -353,16 +353,16 @@ pub fn parseRequest(data: []const u8) RequestParseResult {
 
 /// Encodes method selection response (RFC 1928 Section 3).
 pub fn encodeMethodSelection(method: AuthMethod) [2]u8 {
-    return .{ SOCKS5_VERSION, @intFromEnum(method) };
+    return .{ SOCKS5_VERSION, @backingInt(method) };
 }
 
 /// Encodes default 10-byte SOCKS5 reply with 0.0.0.0:0 bound address.
 pub fn encodeDefaultReply(reply_code: ReplyCode) [10]u8 {
     return .{
         SOCKS5_VERSION,
-        @intFromEnum(reply_code),
+        @backingInt(reply_code),
         0x00, // RSV
-        @intFromEnum(AddressType.ipv4),
+        @backingInt(AddressType.ipv4),
         0x00,
         0x00,
         0x00,
@@ -379,9 +379,9 @@ pub fn encodeReply(buf: []u8, reply_code: ReplyCode, bnd: ?TargetEndpoint) ![]co
         .ipv4 => |ip| {
             if (buf.len < 10) return error.BufferTooSmall;
             buf[0] = SOCKS5_VERSION;
-            buf[1] = @intFromEnum(reply_code);
+            buf[1] = @backingInt(reply_code);
             buf[2] = 0x00;
-            buf[3] = @intFromEnum(AddressType.ipv4);
+            buf[3] = @backingInt(AddressType.ipv4);
             @memcpy(buf[4..8], &ip);
             std.mem.writeInt(u16, buf[8..10][0..2], endpoint.port, .big);
             return buf[0..10];
@@ -389,9 +389,9 @@ pub fn encodeReply(buf: []u8, reply_code: ReplyCode, bnd: ?TargetEndpoint) ![]co
         .ipv6 => |ip| {
             if (buf.len < 22) return error.BufferTooSmall;
             buf[0] = SOCKS5_VERSION;
-            buf[1] = @intFromEnum(reply_code);
+            buf[1] = @backingInt(reply_code);
             buf[2] = 0x00;
-            buf[3] = @intFromEnum(AddressType.ipv6);
+            buf[3] = @backingInt(AddressType.ipv6);
             @memcpy(buf[4..20], &ip);
             std.mem.writeInt(u16, buf[20..22][0..2], endpoint.port, .big);
             return buf[0..22];
@@ -400,9 +400,9 @@ pub fn encodeReply(buf: []u8, reply_code: ReplyCode, bnd: ?TargetEndpoint) ![]co
             const needed = 4 + 1 + @as(usize, d.len) + 2;
             if (buf.len < needed) return error.BufferTooSmall;
             buf[0] = SOCKS5_VERSION;
-            buf[1] = @intFromEnum(reply_code);
+            buf[1] = @backingInt(reply_code);
             buf[2] = 0x00;
-            buf[3] = @intFromEnum(AddressType.domain);
+            buf[3] = @backingInt(AddressType.domain);
             const dlen_usize: usize = d.len;
             buf[4] = d.len;
             @memcpy(buf[5 .. 5 + dlen_usize], d.slice());
@@ -1320,7 +1320,7 @@ test "socks5 endpoint and address formatting on Zig 0.16" {
     try std.testing.expectEqualStrings("127.0.0.1", str_addr_v4);
 
     // IPv6 endpoint and address
-    var ip6: [16]u8 = [_]u8{0} ** 16;
+    var ip6: [16]u8 = @splat(0);
     ip6[15] = 1;
     const ep_v6 = TargetEndpoint.initIpv6(ip6, 443);
     const str_v6 = try std.fmt.bufPrint(&buf, "{f}", .{ep_v6});
@@ -1380,12 +1380,12 @@ test "socks5 request domain owns bytes independently of caller input" {
 }
 
 test "socks5 reply encoder rejects insufficient space without partial output" {
-    var buf: [21]u8 = [_]u8{0xaa} ** 21;
-    try std.testing.expectError(error.BufferTooSmall, encodeReply(&buf, .succeeded, TargetEndpoint.initIpv6([_]u8{0} ** 16, 443)));
+    var buf: [21]u8 = @splat(0xaa);
+    try std.testing.expectError(error.BufferTooSmall, encodeReply(&buf, .succeeded, TargetEndpoint.initIpv6(@splat(0), 443)));
     for (buf) |b| try std.testing.expectEqual(@as(u8, 0xaa), b);
 
     var bytes: [MAX_REQUEST_LEN]u8 = undefined;
-    const address = [_]u8{'x'} ** 255;
+    const address: [255]u8 = @splat('x');
     const bnd = try TargetEndpoint.initDomain(&address, 65535);
     const r = try encodeReply(&bytes, .succeeded, bnd);
     try std.testing.expectEqual(MAX_REQUEST_LEN, r.len);

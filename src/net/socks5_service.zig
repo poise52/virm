@@ -857,7 +857,7 @@ pub const Socks5Service = struct {
 
     fn handleRelayWrite(self: *Socks5Service, s: *Session, dir: Direction) void {
         const dest_fd = if (dir == .client_to_target) s.target_fd else s.client_fd;
-        const q_idx = @intFromEnum(dir);
+        const q_idx = @backingInt(dir);
 
         const slice = s.lifecycle.queues[q_idx].peek() orelse {
             if (dir == .client_to_target) {
@@ -1693,7 +1693,7 @@ fn reviewTail(direction: Direction) !void {
     defer darwin.closeSocket(e.target);
     const src = if (direction == .client_to_target) e.client else e.target;
     const dest = if (direction == .client_to_target) e.target else e.client;
-    const payload = [_]u8{'x'} ** (2 * buffer_pool.BUFFER_SIZE);
+    const payload: [2 * buffer_pool.BUFFER_SIZE]u8 = @splat('x');
     var sent: usize = 0;
     while (sent < payload.len) {
         const wr = try darwin.writeSocket(src, payload[sent..]);

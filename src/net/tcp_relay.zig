@@ -543,7 +543,7 @@ pub const TcpRelay = struct {
             }
         }
 
-        const q_idx = @intFromEnum(dir);
+        const q_idx = @backingInt(dir);
         const slice = s.lifecycle.queues[q_idx].peek() orelse {
             // Queue is empty: turn off write interest to avoid busy looping
             if (dir == .client_to_target) {

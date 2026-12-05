@@ -1,7 +1,7 @@
 min_version = "2026.10.4"
 
 [tools]
-zig = "0.16.0"
+zig = "0.17.1"
 
 [settings]
 lockfile = true
@@ -30,6 +30,10 @@ run = "zig build"
 [tasks.build-safe]
 description = "Build the ReleaseSafe executable"
 run = "zig build -Doptimize=ReleaseSafe"
+
+[tasks.build-small]
+description = "Build the stripped ReleaseSmall executable"
+run = "zig build -Doptimize=ReleaseSmall -Dstrip=true"
 
 [tasks.test]
 description = "Run Debug tests"

@@ -1,8 +1,8 @@
 # Virm
 
-Сетевое ядро на Zig 0.16.0. Реализованы пул буферов, ограниченные FIFO,
-TCP lifecycle и single-worker IPv4 TCP relay через kqueue на macOS.
-Следующий этап — SOCKS5 parser/handshake.
+Ультралёгкое сетевое прокси-ядро на **Zig 0.17.1** для серверов, L4-релеев и роутеров OpenWrt с детерминированными бюджетами памяти (`MemoryProfile`: `openwrt_tiny` / `server`), отсутствием GC и встроенным Control Plane (JSON-RPC 2.0 поверх Unix Domain Socket).
+
+Текущий статус (M0a): пул буферов, ограниченные FIFO, TCP lifecycle, kqueue TCP relay на macOS и прототип SOCKS5 TCP/UDP; выполняется переход на Zig 0.17.1 и подготовка кросс-компиляции Linux/OpenWrt (musl).
 
 ## Подготовка окружения
 
@@ -33,10 +33,11 @@ mise install --locked
 
 ```sh
 mise run build
+mise run build-small
 mise run check
 ```
 
-`check` проверяет рабочее дерево без автоисправлений. Hook проверяет рабочее
+`build-small` собирает минимальный stripped-бинарник (`ReleaseSmall`, `-Dstrip=true`) для встроенных систем и OpenWrt. `check` проверяет рабочее дерево без автоисправлений. Hook проверяет рабочее
 дерево, а не отдельный экспорт Git index; перед коммитом добавьте все связанные
 изменения, нужные для сборки. В CI используйте `mise run check` на чистом checkout
 после установки инструментов. Сетевые тесты текущего relay требуют macOS.

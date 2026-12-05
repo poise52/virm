@@ -54,7 +54,7 @@ pub const KqueueReactor = struct {
             const rc = darwin.kevent(self.kq_fd, @ptrCast(&change), 1, null, 0, null);
             if (rc >= 0) return;
             const errno = darwin.getErrno();
-            if (errno == @intFromEnum(std.posix.E.INTR)) continue;
+            if (errno == @backingInt(std.posix.E.INTR)) continue;
             return ReactorError.KeventRegistrationFailed;
         }
     }
@@ -92,7 +92,7 @@ pub const KqueueReactor = struct {
             const rc = darwin.kevent(self.kq_fd, @ptrCast(&change), 1, null, 0, null);
             if (rc >= 0) return;
             const errno = darwin.getErrno();
-            if (errno == @intFromEnum(std.posix.E.INTR)) continue;
+            if (errno == @backingInt(std.posix.E.INTR)) continue;
             return;
         }
     }
@@ -134,7 +134,7 @@ pub const KqueueReactor = struct {
             }
 
             const errno = darwin.getErrno();
-            if (errno == @intFromEnum(std.posix.E.INTR)) {
+            if (errno == @backingInt(std.posix.E.INTR)) {
                 return 0;
             }
 
