@@ -45,6 +45,16 @@ pub const RuntimeBudgets = struct {
     }
 };
 
+/// TLS configuration shared by inbound listeners and outbound connectors.
+pub const TlsConfig = struct {
+    enabled: bool = false,
+    sni: ?[]const u8 = null,
+    alpn: []const []const u8 = &.{},
+    ca_path: ?[]const u8 = null,
+    cert_path: ?[]const u8 = null,
+    key_path: ?[]const u8 = null,
+};
+
 /// Declarative inbound listener configuration.
 pub const InboundConfig = struct {
     tag: []const u8,
@@ -56,6 +66,9 @@ pub const InboundConfig = struct {
     network: ?capability.Network = null,
     target: ?[]const u8 = null,
     udp_enabled: bool = false,
+    uuid: ?[]const u8 = null,
+    users: []const []const u8 = &.{},
+    tls: TlsConfig = .{},
 
     pub fn effectiveNetwork(self: InboundConfig) capability.Network {
         if (self.network) |net| return net;
@@ -63,8 +76,14 @@ pub const InboundConfig = struct {
             .l4_tcp => .tcp,
             .l4_udp => .udp,
             .socks5 => if (self.udp_enabled) .tcp_udp else .tcp,
+            .vless => .tcp_udp,
             else => .tcp,
         };
+    }
+
+    pub fn effectiveSecurity(self: InboundConfig) capability.Security {
+        if (self.security == .plain and self.tls.enabled) return .tls;
+        return self.security;
     }
 };
 
@@ -79,6 +98,14 @@ pub const OutboundConfig = struct {
     bind_interface: ?[]const u8 = null,
     routing_mark: ?u32 = null,
     prefer_ipv6: bool = false,
+    server_addr: ?[]const u8 = null,
+    uuid: ?[]const u8 = null,
+    tls: TlsConfig = .{},
+
+    pub fn effectiveSecurity(self: OutboundConfig) capability.Security {
+        if (self.security == .plain and self.tls.enabled) return .tls;
+        return self.security;
+    }
 };
 
 /// DNS resolver endpoints for bootstrap and user queries.
@@ -253,11 +280,14 @@ fn validateEngineConfig(
 
         _ = address.ListenTarget.parse(inb.listen) catch return ConfigError.InvalidAddress;
 
+        const inb_sec = inb.effectiveSecurity();
+        if (inb.security == .reality and inb.tls.enabled) return ConfigError.InvalidConfig;
+
         try capability.validate(.{
             .direction = .inbound,
             .protocol = inb.protocol,
             .transport = inb.transport,
-            .security = inb.security,
+            .security = inb_sec,
             .flow = inb.flow,
             .network = inb.effectiveNetwork(),
         }, compiled_caps);
@@ -269,6 +299,17 @@ fn validateEngineConfig(
             },
             .socks5 => {
                 if (inb.target != null) return ConfigError.UnexpectedTarget;
+            },
+            .vless => {
+                if (inb.target != null) return ConfigError.UnexpectedTarget;
+                if (inb.uuid == null and inb.users.len == 0) return ConfigError.InvalidConfig;
+                if (inb.uuid) |u| {
+                    if (!isValidUuidOrString(u)) return ConfigError.InvalidConfig;
+                }
+                for (inb.users) |u| {
+                    if (!isValidUuidOrString(u)) return ConfigError.InvalidConfig;
+                }
+                try validateTlsConfig(inb.tls, inb_sec, true);
             },
             else => {},
         }
@@ -284,14 +325,25 @@ fn validateEngineConfig(
             if (iface.len == 0) return ConfigError.InvalidConfig;
         }
 
+        const out_sec = out.effectiveSecurity();
+        if (out.security == .reality and out.tls.enabled) return ConfigError.InvalidConfig;
+
         try capability.validate(.{
             .direction = .outbound,
             .protocol = out.protocol,
             .transport = out.transport,
-            .security = out.security,
+            .security = out_sec,
             .flow = out.flow,
             .network = out.network,
         }, compiled_caps);
+
+        if (out.protocol == .vless) {
+            const saddr = out.server_addr orelse return ConfigError.MissingTarget;
+            _ = address.Endpoint.parse(saddr) catch return ConfigError.InvalidAddress;
+            const u = out.uuid orelse return ConfigError.InvalidConfig;
+            if (!isValidUuidOrString(u)) return ConfigError.InvalidConfig;
+            try validateTlsConfig(out.tls, out_sec, false);
+        }
     }
 
     if (cfg.dns.bootstrap_server) |s| try validateDnsServer(s);
@@ -318,6 +370,44 @@ fn validateEngineConfig(
         }
         if (rule.ipv4_cidr) |cidr| try validateCidr(cidr, true);
         if (rule.ipv6_cidr) |cidr| try validateCidr(cidr, false);
+    }
+}
+
+fn isValidUuidOrString(text: []const u8) bool {
+    switch (text.len) {
+        0 => return false,
+        32 => {
+            for (text) |ch| {
+                if (!std.ascii.isHex(ch)) return false;
+            }
+            return true;
+        },
+        36 => {
+            if (text[8] != '-' or text[13] != '-' or text[18] != '-' or text[23] != '-') return false;
+            for (text, 0..) |ch, i| {
+                if (i == 8 or i == 13 or i == 18 or i == 23) continue;
+                if (!std.ascii.isHex(ch)) return false;
+            }
+            return true;
+        },
+        else => return text.len <= 30,
+    }
+}
+
+fn validateTlsConfig(tls: TlsConfig, sec: capability.Security, is_inbound: bool) ConfigError!void {
+    if (sec == .tls) {
+        if (is_inbound) {
+            const cert = tls.cert_path orelse return ConfigError.InvalidConfig;
+            const key = tls.key_path orelse return ConfigError.InvalidConfig;
+            if (cert.len == 0 or key.len == 0) return ConfigError.InvalidConfig;
+        }
+        if (tls.ca_path) |p| if (p.len == 0) return ConfigError.InvalidConfig;
+        if (tls.sni) |s| if (s.len == 0) return ConfigError.InvalidConfig;
+        for (tls.alpn) |a| {
+            if (a.len == 0) return ConfigError.InvalidConfig;
+        }
+    } else if (tls.enabled) {
+        return ConfigError.InvalidConfig;
     }
 }
 

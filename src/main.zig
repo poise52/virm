@@ -15,6 +15,8 @@ const OutboundAction = virm.OutboundAction;
 const Socks5Server = virm.Socks5Server;
 const L4TcpServer = virm.L4TcpServer;
 const L4UdpServer = virm.L4UdpServer;
+const VlessServer = virm.VlessServer;
+const VlessForwardServer = virm.VlessForwardServer;
 const DirectOptions = virm.adapter.l4_tcp.DirectOptions;
 
 const Mode = enum {
@@ -164,6 +166,85 @@ fn runL4Udp(
     }
 }
 
+fn runVlessInbound(
+    runtime_alloc: std.mem.Allocator,
+    listen_str: []const u8,
+    listen_info: anytype,
+    router: Router,
+    cfg: virm.WorkerConfig,
+    opts: virm.adapter.vless.VlessInboundOptions,
+) !void {
+    const listener_fd = try sys.createNonBlockingTcpSocket(listen_info.family);
+    defer sys.closeSocket(listener_fd);
+    try sys.setReuseAddress(listener_fd);
+    try sys.bindSocket(listener_fd, listen_info.sa.asSockAddr(), listen_info.sa.len);
+    try sys.listenSocket(listener_fd, 128);
+
+    var server = try VlessServer.init(runtime_alloc, listener_fd, router, cfg, opts);
+    defer server.deinit();
+
+    std.debug.print("virm listening on {s} (mode=vless, tls={}, users={d})\n", .{
+        listen_str,
+        opts.tls.enabled,
+        opts.users.len,
+    });
+
+    while (true) {
+        _ = server.step(500) catch |err| {
+            std.debug.print("Reactor step error: {s}\n", .{@errorName(err)});
+            break;
+        };
+    }
+}
+
+fn runVlessForward(
+    runtime_alloc: std.mem.Allocator,
+    listen_str: []const u8,
+    listen_info: anytype,
+    target_str: []const u8,
+    target_ep: Endpoint,
+    cfg: virm.WorkerConfig,
+    opts: virm.adapter.vless.VlessOutboundOptions,
+) !void {
+    const listener_fd = try sys.createNonBlockingTcpSocket(listen_info.family);
+    defer sys.closeSocket(listener_fd);
+    try sys.setReuseAddress(listener_fd);
+    try sys.bindSocket(listener_fd, listen_info.sa.asSockAddr(), listen_info.sa.len);
+    try sys.listenSocket(listener_fd, 128);
+
+    var server = try VlessForwardServer.init(runtime_alloc, listener_fd, target_ep, cfg, opts);
+    defer server.deinit();
+
+    std.debug.print("virm listening on {s} -> {s} (mode=l4_tcp->vless, tls={})\n", .{
+        listen_str,
+        target_str,
+        opts.tls.enabled,
+    });
+
+    while (true) {
+        _ = server.step(500) catch |err| {
+            std.debug.print("Reactor step error: {s}\n", .{@errorName(err)});
+            break;
+        };
+    }
+}
+
+fn buildAlpnSlices(arena: std.mem.Allocator, alpn: []const []const u8) ![]const [:0]const u8 {
+    if (alpn.len == 0) return &.{};
+    const out = try arena.alloc([:0]const u8, alpn.len);
+    for (alpn, 0..) |a, i| {
+        out[i] = try arena.dupeSentinel(u8, a, 0);
+    }
+    return out;
+}
+
+fn findDefaultOutbound(cfg: config.EngineConfig) ?config.OutboundConfig {
+    for (cfg.outbounds) |out| {
+        if (std.mem.eql(u8, out.tag, cfg.default_outbound)) return out;
+    }
+    return null;
+}
+
 pub fn main(init: std.process.Init) !void {
     const cli_arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(cli_arena);
@@ -239,7 +320,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (config_path) |path| {
         const json_bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, cli_arena, .limited(1024 * 1024));
-        const compiled_caps = capability.CompiledCapabilities.current();
+        const compiled_caps = virm.compiledCapabilities();
         const snap = config.loadFromJson(runtime_alloc, json_bytes, compiled_caps) catch |err| {
             std.debug.print("Config error: {s}\n", .{@errorName(err)});
             return err;
@@ -256,27 +337,20 @@ pub fn main(init: std.process.Init) !void {
         const listen_info = virm.adapter.l4_tcp.endpointToSockAddr(listen_ep) orelse return error.InvalidAddress;
         const cfg = virm.WorkerConfig{ .budgets = snap.budgets };
 
-        var direct_opts: DirectOptions = .{};
-        var prefer_ipv6 = false;
-        for (snap.engine.outbounds) |out| {
-            if (std.mem.eql(u8, out.tag, snap.engine.default_outbound)) {
-                direct_opts = .{
-                    .routing_mark = out.routing_mark,
-                    .bind_interface = out.bind_interface,
-                };
-                prefer_ipv6 = out.prefer_ipv6;
-                break;
-            }
-        }
+        const default_out = findDefaultOutbound(snap.engine);
+        const direct_opts: DirectOptions = if (default_out) |out| .{
+            .routing_mark = out.routing_mark,
+            .bind_interface = out.bind_interface,
+        } else .{};
+        const prefer_ipv6 = if (default_out) |out| out.prefer_ipv6 else false;
+        const dns_cfg: ?dns_resolver.Config = if (snap.engine.dns.bootstrap_server != null or snap.engine.dns.user_server != null) .{
+            .bootstrap_server = if (snap.engine.dns.bootstrap_server) |s| try parseDnsSockAddr(s) else null,
+            .user_server = if (snap.engine.dns.user_server) |s| try parseDnsSockAddr(s) else null,
+        } else null;
 
         switch (inb.protocol) {
             .socks5 => {
                 const router = try buildRouter(cli_arena, snap.engine);
-                const dns_cfg: ?dns_resolver.Config = if (snap.engine.dns.bootstrap_server != null or snap.engine.dns.user_server != null) .{
-                    .bootstrap_server = if (snap.engine.dns.bootstrap_server) |s| try parseDnsSockAddr(s) else null,
-                    .user_server = if (snap.engine.dns.user_server) |s| try parseDnsSockAddr(s) else null,
-                } else null;
-
                 try runSocks5(runtime_alloc, inb.listen, listen_info, router, cfg, .{
                     .udp_enabled = inb.udp_enabled or inb.effectiveNetwork() == .tcp_udp,
                     .dns_config = dns_cfg,
@@ -287,12 +361,68 @@ pub fn main(init: std.process.Init) !void {
             .l4_tcp => {
                 const t_str = inb.target orelse return error.MissingTarget;
                 const target_ep = try Endpoint.parse(t_str);
+                if (default_out) |out| {
+                    if (out.protocol == .vless) {
+                        const srv_ep = try Endpoint.parse(out.server_addr.?);
+                        const uuid = try virm.protocol.vless.parseUuidOrString(out.uuid.?);
+                        const alpn = try buildAlpnSlices(cli_arena, out.tls.alpn);
+                        try runVlessForward(runtime_alloc, inb.listen, listen_info, t_str, target_ep, cfg, .{
+                            .server_addr = srv_ep,
+                            .uuid = uuid,
+                            .direct_opts = direct_opts,
+                            .prefer_ipv6 = prefer_ipv6,
+                            .tls = .{
+                                .enabled = out.effectiveSecurity() == .tls,
+                                .sni = out.tls.sni,
+                                .alpn_protocols = alpn,
+                                .ca_bundle_path = out.tls.ca_path,
+                            },
+                        });
+                        return;
+                    }
+                }
                 try runL4Tcp(runtime_alloc, inb.listen, listen_info, t_str, target_ep, cfg, direct_opts);
             },
             .l4_udp => {
                 const t_str = inb.target orelse return error.MissingTarget;
                 const target_ep = try Endpoint.parse(t_str);
                 try runL4Udp(runtime_alloc, inb.listen, listen_info.sa, t_str, target_ep, cfg);
+            },
+            .vless => {
+                const router = try buildRouter(cli_arena, snap.engine);
+                const user_count = inb.users.len + @as(usize, if (inb.uuid != null) 1 else 0);
+                const uuids = try cli_arena.alloc([16]u8, user_count);
+                var ui: usize = 0;
+                if (inb.uuid) |u| {
+                    uuids[ui] = try virm.protocol.vless.parseUuidOrString(u);
+                    ui += 1;
+                }
+                for (inb.users) |u| {
+                    uuids[ui] = try virm.protocol.vless.parseUuidOrString(u);
+                    ui += 1;
+                }
+                const tls_enabled = inb.effectiveSecurity() == .tls;
+                const cert_pem: ?[]const u8 = if (tls_enabled)
+                    try std.Io.Dir.cwd().readFileAlloc(init.io, inb.tls.cert_path.?, cli_arena, .limited(1024 * 1024))
+                else
+                    null;
+                const key_pem: ?[]const u8 = if (tls_enabled)
+                    try std.Io.Dir.cwd().readFileAlloc(init.io, inb.tls.key_path.?, cli_arena, .limited(1024 * 1024))
+                else
+                    null;
+                const alpn = try buildAlpnSlices(cli_arena, inb.tls.alpn);
+                try runVlessInbound(runtime_alloc, inb.listen, listen_info, router, cfg, .{
+                    .users = uuids,
+                    .tls = .{
+                        .enabled = tls_enabled,
+                        .cert_pem = cert_pem,
+                        .key_pem = key_pem,
+                        .alpn_protocols = alpn,
+                    },
+                    .dns_config = dns_cfg,
+                    .direct_opts = direct_opts,
+                    .prefer_ipv6 = prefer_ipv6,
+                });
             },
             else => return capability.CapabilityError.UnsupportedProtocol,
         }

@@ -72,7 +72,9 @@ pub const CompiledCapabilities = struct {
 
     /// Returns capabilities compiled into the current build target.
     pub fn current() CompiledCapabilities {
-        return .{};
+        return .{
+            .has_vless = true,
+        };
     }
 };
 

@@ -1,0 +1,1990 @@
+const std = @import("std");
+const sys = @import("../platform/sys.zig");
+const address = @import("../core/address.zig");
+const dns_resolver = @import("../dns/resolver.zig");
+const vless_proto = @import("../protocol/vless.zig");
+const router_mod = @import("../routing/router.zig");
+const poller_mod = @import("../runtime/poller.zig");
+const buffer_pool = @import("../runtime/buffer_pool.zig");
+const session_table = @import("../runtime/session_table.zig");
+const tcp_lifecycle = @import("../runtime/tcp_lifecycle.zig");
+const duplex_pump = @import("../runtime/duplex_pump.zig");
+const worker_mod = @import("../runtime/worker.zig");
+const l4_tcp = @import("l4_tcp.zig");
+const security = @import("../security/layer.zig");
+const security_pool = @import("../security/pool.zig");
+
+pub const Worker = worker_mod.Worker;
+pub const WorkerConfig = worker_mod.WorkerConfig;
+pub const SecurityPool = security.SecurityPool;
+pub const SecurityLayer = security.SecurityLayer;
+pub const TlsSlotHandle = security.TlsSlotHandle;
+
+pub const VlessAdapterError = error{
+    InvalidUsers,
+    InvalidTlsConfig,
+    InvalidServerAddress,
+    TlsDisabled,
+    PoolExhausted,
+};
+
+pub const VlessInboundTlsOptions = struct {
+    enabled: bool = false,
+    cert_pem: ?[]const u8 = null,
+    key_pem: ?[]const u8 = null,
+    alpn_protocols: []const [:0]const u8 = &.{},
+};
+
+pub const VlessInboundOptions = struct {
+    users: []const [16]u8,
+    tls: VlessInboundTlsOptions = .{},
+    dns_config: ?dns_resolver.Config = null,
+    direct_opts: l4_tcp.DirectOptions = .{},
+    prefer_ipv6: bool = false,
+};
+
+pub const VlessOutboundTlsOptions = struct {
+    enabled: bool = false,
+    sni: ?[]const u8 = null,
+    alpn_protocols: []const [:0]const u8 = &.{},
+    ca_bundle_path: ?[]const u8 = null,
+    ca_bundle_pem: ?[]const u8 = null,
+    use_system_ca: bool = true,
+};
+
+pub const VlessOutboundOptions = struct {
+    server_addr: address.Endpoint,
+    uuid: [16]u8,
+    tls: VlessOutboundTlsOptions = .{},
+    direct_opts: l4_tcp.DirectOptions = .{},
+    prefer_ipv6: bool = false,
+};
+
+const SessionState = enum(u4) {
+    none,
+    tls_handshake,
+    vless_request,
+    dns_resolving,
+    tcp_connecting,
+    sending_response,
+    relay_plain_tcp,
+    relay_tls_tcp,
+    relay_udp,
+    closing_tls,
+};
+
+const PendingDns = struct {
+    gen: u24,
+    port: u16,
+    domain: address.DomainName,
+    tried_fallback: bool = false,
+};
+
+const VlessUdpState = struct {
+    tcp_slot: u32,
+    tcp_gen: u24,
+    udp_fd: sys.Fd = sys.invalid_fd,
+    udp_interest: poller_mod.Interest = .{},
+    target_sa: sys.SockAddr = .{},
+    decoder: vless_proto.UdpFrameDecoder = vless_proto.UdpFrameDecoder.init(),
+};
+
+const MAX_UDP_DATAGRAMS_PER_EVENT: usize = 64;
+
+/// VLESS v0 Inbound Server supporting Raw TCP, TLS (via SecurityPool/SecurityLayer),
+/// TCP (0x01) + Standard UDP (0x02) framing, multi-user UUIDs, and async DnsResolver.
+pub const VlessServer = struct {
+    allocator: std.mem.Allocator,
+    worker: Worker,
+    router: router_mod.Router,
+    opts: VlessInboundOptions,
+    users: [][16]u8,
+    sec_pool: ?SecurityPool,
+    // Indexed by Worker session slot; null/empty when plaintext so plain sessions stay compact.
+    security_idx: []?u16,
+    security_gen: []u16,
+    states: []SessionState,
+    session_gens: []u24,
+    req_cmds: []vless_proto.Command,
+    req_ports: []u16,
+    resp_off: []u8,
+    hs_parsers: session_table.SessionTable(vless_proto.VlessRequestParser),
+    hs_parser_slot: []u32,
+    hs_parser_gen: []u24,
+    udp_table: session_table.SessionTable(VlessUdpState),
+    udp_slot: []u32,
+    udp_gen: []u24,
+    dns: ?dns_resolver.DnsResolver,
+    pending_dns: []?PendingDns,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        listener_fd: sys.Fd,
+        router: router_mod.Router,
+        cfg: WorkerConfig,
+        opts: VlessInboundOptions,
+    ) !VlessServer {
+        if (opts.users.len == 0) return VlessAdapterError.InvalidUsers;
+        if (opts.tls.enabled) {
+            if (!security_pool.tls_enabled) return security.SecurityError.TlsDisabled;
+            if (opts.tls.cert_pem == null or opts.tls.key_pem == null) {
+                return VlessAdapterError.InvalidTlsConfig;
+            }
+        }
+
+        const users = try allocator.dupe([16]u8, opts.users);
+        errdefer allocator.free(users);
+
+        var worker = try Worker.init(allocator, listener_fd, cfg);
+        errdefer worker.deinit(allocator);
+
+        var sec_pool: ?SecurityPool = null;
+        var security_idx: []?u16 = &.{};
+        var security_gen: []u16 = &.{};
+        const cap: usize = cfg.budgets.tcp_sessions;
+
+        if (opts.tls.enabled) {
+            sec_pool = try SecurityPool.initFromBudgets(allocator, cfg.budgets);
+            errdefer if (sec_pool) |*p| p.deinit();
+
+            security_idx = try allocator.alloc(?u16, cap);
+            errdefer allocator.free(security_idx);
+            @memset(security_idx, null);
+
+            security_gen = try allocator.alloc(u16, cap);
+            errdefer allocator.free(security_gen);
+            @memset(security_gen, 0);
+        }
+
+        const states = try allocator.alloc(SessionState, cap);
+        errdefer allocator.free(states);
+        @memset(states, .none);
+
+        const session_gens = try allocator.alloc(u24, cap);
+        errdefer allocator.free(session_gens);
+        @memset(session_gens, 0);
+
+        const req_cmds = try allocator.alloc(vless_proto.Command, cap);
+        errdefer allocator.free(req_cmds);
+        @memset(req_cmds, .tcp);
+
+        const req_ports = try allocator.alloc(u16, cap);
+        errdefer allocator.free(req_ports);
+        @memset(req_ports, 0);
+
+        const resp_off = try allocator.alloc(u8, cap);
+        errdefer allocator.free(resp_off);
+        @memset(resp_off, 0);
+
+        var hs_parsers = try session_table.SessionTable(vless_proto.VlessRequestParser).init(allocator, cfg.budgets.handshakes);
+        errdefer hs_parsers.deinit(allocator);
+
+        const hs_parser_slot = try allocator.alloc(u32, cap);
+        errdefer allocator.free(hs_parser_slot);
+        @memset(hs_parser_slot, 0);
+
+        const hs_parser_gen = try allocator.alloc(u24, cap);
+        errdefer allocator.free(hs_parser_gen);
+        @memset(hs_parser_gen, 0);
+
+        var udp_table = try session_table.SessionTable(VlessUdpState).init(allocator, cfg.budgets.udp_associations);
+        errdefer udp_table.deinit(allocator);
+
+        const udp_slot = try allocator.alloc(u32, cap);
+        errdefer allocator.free(udp_slot);
+        @memset(udp_slot, 0);
+
+        const udp_gen = try allocator.alloc(u24, cap);
+        errdefer allocator.free(udp_gen);
+        @memset(udp_gen, 0);
+
+        var dns: ?dns_resolver.DnsResolver = null;
+        var pending_dns: []?PendingDns = &.{};
+        if (opts.dns_config) |dns_cfg| {
+            dns = try dns_resolver.DnsResolver.init(allocator, &worker.poller, dns_cfg);
+            errdefer if (dns) |*d| d.deinit(&worker.poller, allocator);
+
+            pending_dns = try allocator.alloc(?PendingDns, cap);
+            @memset(pending_dns, null);
+        }
+
+        return .{
+            .allocator = allocator,
+            .worker = worker,
+            .router = router,
+            .opts = opts,
+            .users = users,
+            .sec_pool = sec_pool,
+            .security_idx = security_idx,
+            .security_gen = security_gen,
+            .states = states,
+            .session_gens = session_gens,
+            .req_cmds = req_cmds,
+            .req_ports = req_ports,
+            .resp_off = resp_off,
+            .hs_parsers = hs_parsers,
+            .hs_parser_slot = hs_parser_slot,
+            .hs_parser_gen = hs_parser_gen,
+            .udp_table = udp_table,
+            .udp_slot = udp_slot,
+            .udp_gen = udp_gen,
+            .dns = dns,
+            .pending_dns = pending_dns,
+        };
+    }
+
+    pub fn deinit(self: *VlessServer) void {
+        // Release all per-session aux resources (UDP sockets, TLS slots) before Worker.deinit.
+        for (self.states, 0..) |st, idx| {
+            if (st != .none) {
+                const slot: u32 = @intCast(idx);
+                self.cleanupAuxForSlot(slot);
+            }
+        }
+        if (self.dns) |*resolver| {
+            resolver.deinit(&self.worker.poller, self.allocator);
+            self.allocator.free(self.pending_dns);
+        }
+        self.udp_table.deinit(self.allocator);
+        self.allocator.free(self.udp_gen);
+        self.allocator.free(self.udp_slot);
+        self.hs_parsers.deinit(self.allocator);
+        self.allocator.free(self.hs_parser_gen);
+        self.allocator.free(self.hs_parser_slot);
+        self.allocator.free(self.resp_off);
+        self.allocator.free(self.req_ports);
+        self.allocator.free(self.req_cmds);
+        self.allocator.free(self.session_gens);
+        self.allocator.free(self.states);
+        if (self.sec_pool) |*pool| {
+            pool.deinit();
+            self.allocator.free(self.security_gen);
+            self.allocator.free(self.security_idx);
+        }
+        self.worker.deinit(self.allocator);
+        self.allocator.free(self.users);
+        self.* = undefined;
+    }
+
+    pub fn step(self: *VlessServer, max_wait_ms: ?i64) !usize {
+        return self.worker.stepWithHandler(max_wait_ms, self);
+    }
+
+    pub fn activeSessions(self: *const VlessServer) u32 {
+        return self.worker.sessions.activeCount();
+    }
+
+    pub fn nextAuxDeadlineMs(self: *const VlessServer) ?i64 {
+        if (self.dns) |*resolver| {
+            return resolver.nextDeadlineMs();
+        }
+        return null;
+    }
+
+    pub fn onTick(self: *VlessServer, w: *Worker, now_ms: i64) void {
+        if (self.dns) |*resolver| {
+            var results: [16]dns_resolver.DnsResult = undefined;
+            const n = resolver.expireTimeouts(now_ms, &results);
+            if (n > 0) self.processDnsResults(w, results[0..n], now_ms);
+        }
+
+        // Sweep sessions that Worker expired via deadlines so TLS/UDP slots are never leaked.
+        for (self.states, 0..) |st, idx| {
+            if (st == .none) continue;
+            const slot: u32 = @intCast(idx);
+            const gen = self.session_gens[slot];
+            if (w.sessions.get(slot, gen) == null) {
+                self.cleanupAuxForSlot(slot);
+            }
+        }
+    }
+
+    pub fn onAccept(
+        self: *VlessServer,
+        w: *Worker,
+        client_fd: sys.Fd,
+        _: sys.SockAddr,
+        now_ms: i64,
+    ) void {
+        sys.setTcpNoDelay(client_fd, true) catch {};
+        const handle = w.acceptSession(client_fd, sys.invalid_fd, .handshake, now_ms) catch {
+            sys.closeSocket(client_fd);
+            return;
+        };
+
+        const slot = handle.slot;
+        self.session_gens[slot] = handle.gen;
+        self.states[slot] = .none;
+        self.resp_off[slot] = 0;
+        self.hs_parser_slot[slot] = 0;
+        self.hs_parser_gen[slot] = 0;
+        self.udp_slot[slot] = 0;
+        self.udp_gen[slot] = 0;
+        if (self.pending_dns.len > 0) self.pending_dns[slot] = null;
+
+        if (self.opts.tls.enabled) {
+            const pool = &self.sec_pool.?;
+            const layer = SecurityLayer.initTlsServer(pool, .{
+                .cert_pem = self.opts.tls.cert_pem.?,
+                .key_pem = self.opts.tls.key_pem.?,
+                .alpn_protocols = self.opts.tls.alpn_protocols,
+                .bio = .{ .fd = client_fd },
+            }) catch {
+                self.abortSession(w, slot, handle.gen);
+                return;
+            };
+            self.security_idx[slot] = layer.tls.idx;
+            self.security_gen[slot] = layer.tls.gen;
+            self.states[slot] = .tls_handshake;
+            self.driveTlsHandshake(w, slot, handle.gen, now_ms);
+        } else {
+            const p_handle = self.hs_parsers.allocate(vless_proto.VlessRequestParser.init()) catch {
+                self.abortSession(w, slot, handle.gen);
+                return;
+            };
+            self.hs_parser_slot[slot] = p_handle.slot;
+            self.hs_parser_gen[slot] = p_handle.gen;
+            self.states[slot] = .vless_request;
+        }
+    }
+
+    pub fn onHandshakeEvent(
+        self: *VlessServer,
+        w: *Worker,
+        slot: u32,
+        gen: u24,
+        ev: poller_mod.ReadyEvent,
+        now_ms: i64,
+    ) void {
+        if (w.sessions.get(slot, gen) == null) return;
+        switch (self.states[slot]) {
+            .tls_handshake => self.driveTlsHandshake(w, slot, gen, now_ms),
+            .vless_request => self.readVlessRequest(w, slot, gen, ev.eof, now_ms),
+            .sending_response => self.flushTlsResponse(w, slot, gen, now_ms),
+            .relay_tls_tcp => self.handleTlsRelayClientEvent(w, slot, gen, ev, now_ms),
+            .relay_udp => self.handleUdpClientEvent(w, slot, gen, ev, now_ms),
+            .closing_tls => self.driveTlsClose(w, slot, gen, now_ms),
+            else => {},
+        }
+    }
+
+    pub fn onConnectComplete(
+        self: *VlessServer,
+        w: *Worker,
+        slot: u32,
+        gen: u24,
+        ok: bool,
+        now_ms: i64,
+    ) void {
+        if (w.sessions.get(slot, gen) == null) return;
+        if (!ok) {
+            self.abortSession(w, slot, gen);
+            return;
+        }
+        w.setInterest(slot, gen, .target, .{ .read = false, .write = false });
+        self.sendVlessResponse(w, slot, gen, now_ms);
+    }
+
+    pub fn onReplyFlushed(
+        self: *VlessServer,
+        w: *Worker,
+        slot: u32,
+        gen: u24,
+        now_ms: i64,
+    ) void {
+        const s = w.sessions.get(slot, gen) orelse return;
+        const hs = w.handshakes.get(s.handshake_slot, s.handshake_gen) orelse {
+            self.abortSession(w, slot, gen);
+            return;
+        };
+
+        if (self.states[slot] == .relay_udp) {
+            var tmp: [1024]u8 = undefined;
+            const plen: usize = hs.pending_len;
+            if (plen > 0) {
+                @memcpy(tmp[0..plen], hs.pending_buf[0..plen]);
+                hs.pending_len = 0;
+            }
+            w.cancelDeadline(slot, 0);
+            w.handshakes.release(s.handshake_slot, s.handshake_gen) catch {};
+            s.handshake_gen = 0;
+            s.phase = .handshake;
+            w.setInterest(slot, gen, .client, .{ .read = true, .write = false });
+            if (plen > 0) {
+                self.feedUdpClientBytes(w, slot, gen, tmp[0..plen], now_ms);
+            }
+            return;
+        }
+
+        // Plaintext TCP relay: transfer any trailing bytes into lifecycle and enter Worker relay.
+        const plen: usize = hs.pending_len;
+        if (plen > 0) {
+            const buf_handle = w.pool.acquire() orelse {
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            @memcpy(w.pool.slice(buf_handle)[0..plen], hs.pending_buf[0..plen]);
+            _ = s.lifecycle.onDataRead(.client_to_target, buf_handle, plen) catch {
+                w.pool.release(buf_handle) catch {};
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            hs.pending_len = 0;
+        }
+        w.enterRelay(slot, gen);
+        if (plen > 0) {
+            const out = duplex_pump.pumpWrite(sys, s.target_fd, .client_to_target, &s.lifecycle, &w.pool);
+            w.applyPumpOutcome(slot, gen, .client_to_target, out);
+        }
+    }
+
+    pub fn onAuxEvent(
+        self: *VlessServer,
+        w: *Worker,
+        ev: poller_mod.ReadyEvent,
+        now_ms: i64,
+    ) void {
+        if (dns_resolver.isDnsToken(ev.token)) {
+            if (self.dns) |*resolver| {
+                var results: [16]dns_resolver.DnsResult = undefined;
+                const n = resolver.handleEvent(ev, &results) catch return;
+                if (n > 0) self.processDnsResults(w, results[0..n], now_ms);
+            }
+            return;
+        }
+
+        const slot = ev.token.slot;
+        const gen = ev.token.gen;
+        if (slot >= self.states.len) return;
+        const s = w.sessions.get(slot, gen) orelse return;
+
+        if (self.states[slot] == .relay_tls_tcp and ev.token.role == .target) {
+            if (ev.fd) |f| if (f != s.target_fd) return;
+            self.handleTlsRelayTargetEvent(w, slot, gen, ev, now_ms);
+            return;
+        }
+
+        if (self.states[slot] == .relay_udp and ev.token.role == .target) {
+            self.handleUdpTargetEvent(w, slot, gen, ev, now_ms);
+            return;
+        }
+    }
+
+    fn getSecurityLayer(self: *const VlessServer, slot: u32) SecurityLayer {
+        if (self.security_idx.len == 0) return .plain;
+        const idx = self.security_idx[slot] orelse return .plain;
+        return .{ .tls = .{ .idx = idx, .gen = self.security_gen[slot] } };
+    }
+
+    fn cleanupAuxForSlot(self: *VlessServer, slot: u32) void {
+        if (self.hs_parser_gen[slot] != 0) {
+            self.hs_parsers.release(self.hs_parser_slot[slot], self.hs_parser_gen[slot]) catch {};
+            self.hs_parser_gen[slot] = 0;
+        }
+        if (self.udp_gen[slot] != 0) {
+            if (self.udp_table.get(self.udp_slot[slot], self.udp_gen[slot])) |ust| {
+                if (ust.udp_fd != sys.invalid_fd) {
+                    self.worker.poller.unregister(ust.udp_fd, ust.udp_interest);
+                    sys.closeSocket(ust.udp_fd);
+                    ust.udp_fd = sys.invalid_fd;
+                }
+            }
+            self.udp_table.release(self.udp_slot[slot], self.udp_gen[slot]) catch {};
+            self.udp_gen[slot] = 0;
+        }
+        if (self.security_idx.len > 0) {
+            if (self.security_idx[slot]) |idx| {
+                const layer: SecurityLayer = .{ .tls = .{ .idx = idx, .gen = self.security_gen[slot] } };
+                layer.deinit(&self.sec_pool.?);
+                self.security_idx[slot] = null;
+                self.security_gen[slot] = 0;
+            }
+        }
+        if (self.pending_dns.len > 0) {
+            self.pending_dns[slot] = null;
+        }
+        self.states[slot] = .none;
+    }
+
+    fn abortSession(self: *VlessServer, w: *Worker, slot: u32, gen: u24) void {
+        self.cleanupAuxForSlot(slot);
+        w.closeSession(slot, gen);
+    }
+
+    fn beginTlsClose(self: *VlessServer, w: *Worker, slot: u32, gen: u24, now_ms: i64) void {
+        const layer = self.getSecurityLayer(slot);
+        if (layer == .plain) {
+            self.abortSession(w, slot, gen);
+            return;
+        }
+        w.detachTarget(slot, gen);
+        if (self.udp_gen[slot] != 0) {
+            if (self.udp_table.get(self.udp_slot[slot], self.udp_gen[slot])) |ust| {
+                if (ust.udp_fd != sys.invalid_fd) {
+                    w.poller.unregister(ust.udp_fd, ust.udp_interest);
+                    sys.closeSocket(ust.udp_fd);
+                    ust.udp_fd = sys.invalid_fd;
+                }
+            }
+            self.udp_table.release(self.udp_slot[slot], self.udp_gen[slot]) catch {};
+            self.udp_gen[slot] = 0;
+        }
+        const s = w.sessions.get(slot, gen) orelse return;
+        s.phase = .handshake;
+        self.states[slot] = .closing_tls;
+        w.armDeadline(slot, 0, now_ms + security_pool.CLOSE_NOTIFY_TIMEOUT_MS);
+        self.driveTlsClose(w, slot, gen, now_ms);
+    }
+
+    fn driveTlsClose(self: *VlessServer, w: *Worker, slot: u32, gen: u24, now_ms: i64) void {
+        const layer = self.getSecurityLayer(slot);
+        if (layer == .plain) {
+            self.abortSession(w, slot, gen);
+            return;
+        }
+        const pool = &self.sec_pool.?;
+        const step_res = layer.closeNotifyStep(pool, now_ms) catch {
+            self.abortSession(w, slot, gen);
+            return;
+        };
+        switch (step_res) {
+            .closed, .timed_out => self.abortSession(w, slot, gen),
+            .want_read => w.setInterest(slot, gen, .client, .{ .read = true, .write = false }),
+            .want_write => w.setInterest(slot, gen, .client, .{ .read = false, .write = true }),
+        }
+    }
+
+    fn driveTlsHandshake(self: *VlessServer, w: *Worker, slot: u32, gen: u24, now_ms: i64) void {
+        const layer = self.getSecurityLayer(slot);
+        const pool = &self.sec_pool.?;
+        const step_res = layer.handshakeStep(pool) catch {
+            self.abortSession(w, slot, gen);
+            return;
+        };
+        switch (step_res) {
+            .want_read => w.setInterest(slot, gen, .client, .{ .read = true, .write = false }),
+            .want_write => w.setInterest(slot, gen, .client, .{ .read = false, .write = true }),
+            .complete => {
+                const p_handle = self.hs_parsers.allocate(vless_proto.VlessRequestParser.init()) catch {
+                    self.abortSession(w, slot, gen);
+                    return;
+                };
+                self.hs_parser_slot[slot] = p_handle.slot;
+                self.hs_parser_gen[slot] = p_handle.gen;
+                self.states[slot] = .vless_request;
+                w.setInterest(slot, gen, .client, .{ .read = true, .write = false });
+                self.readVlessRequest(w, slot, gen, false, now_ms);
+            },
+        }
+    }
+
+    fn readVlessRequest(self: *VlessServer, w: *Worker, slot: u32, gen: u24, eof_hint: bool, now_ms: i64) void {
+        const s = w.sessions.get(slot, gen) orelse return;
+        const layer = self.getSecurityLayer(slot);
+        var buf: [1024]u8 = undefined;
+
+        while (true) {
+            const parser = self.hs_parsers.get(self.hs_parser_slot[slot], self.hs_parser_gen[slot]) orelse {
+                self.abortSession(w, slot, gen);
+                return;
+            };
+
+            var n: usize = 0;
+            if (layer == .tls) {
+                const r = layer.read(&self.sec_pool.?, s.client_fd, &buf) catch {
+                    self.abortSession(w, slot, gen);
+                    return;
+                };
+                switch (r) {
+                    .data => |len| n = len,
+                    .eof => {
+                        _ = parser.feedEof();
+                        self.abortSession(w, slot, gen);
+                        return;
+                    },
+                    .want_read => {
+                        w.setInterest(slot, gen, .client, .{ .read = true, .write = false });
+                        return;
+                    },
+                    .want_write => {
+                        w.setInterest(slot, gen, .client, .{ .read = false, .write = true });
+                        return;
+                    },
+                }
+            } else {
+                const r = sys.readSocket(s.client_fd, &buf) catch {
+                    self.abortSession(w, slot, gen);
+                    return;
+                };
+                switch (r) {
+                    .Ok => |len| {
+                        if (len == 0) {
+                            _ = parser.feedEof();
+                            self.abortSession(w, slot, gen);
+                            return;
+                        }
+                        n = len;
+                    },
+                    .Eof => {
+                        _ = parser.feedEof();
+                        self.abortSession(w, slot, gen);
+                        return;
+                    },
+                    .WouldBlock => {
+                        if (eof_hint) {
+                            _ = parser.feedEof();
+                            self.abortSession(w, slot, gen);
+                        }
+                        return;
+                    },
+                    .Reset => {
+                        self.abortSession(w, slot, gen);
+                        return;
+                    },
+                }
+            }
+
+            switch (parser.feed(buf[0..n])) {
+                .need_more => continue,
+                .err => {
+                    self.abortSession(w, slot, gen);
+                    return;
+                },
+                .done => |rd| {
+                    if (!isAuthorizedUuid(self.users, rd.request.uuid)) {
+                        self.abortSession(w, slot, gen);
+                        return;
+                    }
+                    self.hs_parsers.release(self.hs_parser_slot[slot], self.hs_parser_gen[slot]) catch {};
+                    self.hs_parser_gen[slot] = 0;
+
+                    const leftover = buf[rd.consumed..n];
+                    if (!self.storePending(w, slot, gen, leftover)) {
+                        self.abortSession(w, slot, gen);
+                        return;
+                    }
+                    self.handleVlessRequest(w, slot, gen, rd.request, now_ms);
+                    return;
+                },
+            }
+        }
+    }
+
+    fn handleVlessRequest(
+        self: *VlessServer,
+        w: *Worker,
+        slot: u32,
+        gen: u24,
+        req: vless_proto.VlessRequest,
+        now_ms: i64,
+    ) void {
+        if (self.router.route(req.endpoint) == .block) {
+            self.abortSession(w, slot, gen);
+            return;
+        }
+        self.req_cmds[slot] = req.command;
+        self.req_ports[slot] = req.endpoint.port;
+
+        switch (req.endpoint.addr) {
+            .ipv4, .ipv6 => self.connectTarget(w, slot, gen, req.endpoint, now_ms),
+            .domain => |dom| {
+                const resolver = if (self.dns) |*r| r else {
+                    self.abortSession(w, slot, gen);
+                    return;
+                };
+                const qtype: dns_resolver.RecordType = if (self.opts.prefer_ipv6) .aaaa else .a;
+                const user_data = (@as(u64, gen) << 32) | @as(u64, slot);
+                self.pending_dns[slot] = .{
+                    .gen = gen,
+                    .port = req.endpoint.port,
+                    .domain = dom,
+                    .tried_fallback = false,
+                };
+                _ = resolver.resolveUser(dom.slice(), qtype, now_ms, user_data) catch {
+                    self.pending_dns[slot] = null;
+                    self.abortSession(w, slot, gen);
+                    return;
+                };
+                self.states[slot] = .dns_resolving;
+                w.setInterest(slot, gen, .client, .{ .read = false, .write = false });
+                w.armDeadline(slot, 0, now_ms + w.cfg.connect_timeout_ms);
+            },
+        }
+    }
+
+    fn connectTarget(
+        self: *VlessServer,
+        w: *Worker,
+        slot: u32,
+        gen: u24,
+        ep: address.Endpoint,
+        now_ms: i64,
+    ) void {
+        const target_info = l4_tcp.endpointToSockAddr(ep) orelse {
+            self.abortSession(w, slot, gen);
+            return;
+        };
+
+        if (self.req_cmds[slot] == .udp) {
+            const udp_fd = sys.createNonBlockingUdpSocket(target_info.family) catch {
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            l4_tcp.applyDirectOptions(udp_fd, self.opts.direct_opts) catch {
+                sys.closeSocket(udp_fd);
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            const u_handle = self.udp_table.allocate(.{
+                .tcp_slot = slot,
+                .tcp_gen = gen,
+                .udp_fd = udp_fd,
+                .udp_interest = .{ .read = true },
+                .target_sa = target_info.sa,
+            }) catch {
+                sys.closeSocket(udp_fd);
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            w.poller.register(udp_fd, .{ .read = true }, .{
+                .kind = .udp_assoc,
+                .role = .target,
+                .gen = gen,
+                .slot = slot,
+            }) catch {
+                self.udp_table.release(u_handle.slot, u_handle.gen) catch {};
+                sys.closeSocket(udp_fd);
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            self.udp_slot[slot] = u_handle.slot;
+            self.udp_gen[slot] = u_handle.gen;
+            self.sendVlessResponse(w, slot, gen, now_ms);
+            return;
+        }
+
+        const target_fd = sys.createNonBlockingTcpSocket(target_info.family) catch {
+            self.abortSession(w, slot, gen);
+            return;
+        };
+        l4_tcp.applyDirectOptions(target_fd, self.opts.direct_opts) catch {
+            sys.closeSocket(target_fd);
+            self.abortSession(w, slot, gen);
+            return;
+        };
+        sys.setTcpNoDelay(target_fd, true) catch {};
+
+        const conn_res = sys.connectNonBlocking(target_fd, target_info.sa.asSockAddr(), target_info.sa.len) catch {
+            sys.closeSocket(target_fd);
+            self.abortSession(w, slot, gen);
+            return;
+        };
+
+        if (conn_res == .InProgress) {
+            w.setInterest(slot, gen, .client, .{ .read = false, .write = false });
+            w.attachTarget(slot, gen, target_fd, .{ .write = true }) catch {
+                sys.closeSocket(target_fd);
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            const s = w.sessions.get(slot, gen) orelse return;
+            s.phase = .connecting;
+            self.states[slot] = .tcp_connecting;
+            w.armDeadline(slot, 0, now_ms + w.cfg.connect_timeout_ms);
+        } else {
+            w.attachTarget(slot, gen, target_fd, .{}) catch {
+                sys.closeSocket(target_fd);
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            self.sendVlessResponse(w, slot, gen, now_ms);
+        }
+    }
+
+    fn sendVlessResponse(self: *VlessServer, w: *Worker, slot: u32, gen: u24, now_ms: i64) void {
+        const resp = vless_proto.encodeResponse();
+        const layer = self.getSecurityLayer(slot);
+        if (layer == .plain) {
+            self.states[slot] = if (self.req_cmds[slot] == .udp) .relay_udp else .relay_plain_tcp;
+            w.startReplyFlushWithHandler(slot, gen, &resp, now_ms, self);
+            return;
+        }
+
+        // TLS session: keep Worker phase as .handshake and route target_fd via .udp_assoc token.
+        const s = w.sessions.get(slot, gen) orelse return;
+        s.phase = .handshake;
+        if (self.req_cmds[slot] == .tcp and s.target_fd != sys.invalid_fd) {
+            w.poller.unregister(s.target_fd, s.target_interest);
+            w.poller.register(s.target_fd, .{ .read = true }, .{
+                .kind = .udp_assoc,
+                .role = .target,
+                .gen = gen,
+                .slot = slot,
+            }) catch {
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            s.target_interest = .{ .read = true };
+        }
+        self.resp_off[slot] = 0;
+        self.states[slot] = .sending_response;
+        self.flushTlsResponse(w, slot, gen, now_ms);
+    }
+
+    fn flushTlsResponse(self: *VlessServer, w: *Worker, slot: u32, gen: u24, now_ms: i64) void {
+        const s = w.sessions.get(slot, gen) orelse return;
+        const layer = self.getSecurityLayer(slot);
+        const resp = vless_proto.encodeResponse();
+        while (self.resp_off[slot] < resp.len) {
+            const wr = layer.write(&self.sec_pool.?, s.client_fd, resp[self.resp_off[slot]..]) catch {
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            switch (wr) {
+                .written => |n| self.resp_off[slot] += @intCast(n),
+                .want_write => {
+                    w.setInterest(slot, gen, .client, .{ .read = false, .write = true });
+                    return;
+                },
+                .want_read => {
+                    w.setInterest(slot, gen, .client, .{ .read = true, .write = false });
+                    return;
+                },
+            }
+        }
+
+        w.cancelDeadline(slot, 0);
+        var pending_tmp: [1024]u8 = undefined;
+        var plen: usize = 0;
+        if (s.handshake_gen != 0) {
+            if (w.handshakes.get(s.handshake_slot, s.handshake_gen)) |hs| {
+                plen = hs.pending_len;
+                if (plen > 0) @memcpy(pending_tmp[0..plen], hs.pending_buf[0..plen]);
+            }
+            w.handshakes.release(s.handshake_slot, s.handshake_gen) catch {};
+            s.handshake_gen = 0;
+        }
+
+        if (self.req_cmds[slot] == .udp) {
+            self.states[slot] = .relay_udp;
+            w.setInterest(slot, gen, .client, .{ .read = true, .write = false });
+            if (plen > 0) self.feedUdpClientBytes(w, slot, gen, pending_tmp[0..plen], now_ms);
+            return;
+        }
+
+        self.states[slot] = .relay_tls_tcp;
+        w.setInterest(slot, gen, .client, .{ .read = true, .write = false });
+        if (plen > 0) {
+            const buf_handle = w.pool.acquire() orelse {
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            @memcpy(w.pool.slice(buf_handle)[0..plen], pending_tmp[0..plen]);
+            _ = s.lifecycle.onDataRead(.client_to_target, buf_handle, plen) catch {
+                w.pool.release(buf_handle) catch {};
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            const out = duplex_pump.pumpWrite(sys, s.target_fd, .client_to_target, &s.lifecycle, &w.pool);
+            self.applyTlsTargetWriteOutcome(w, slot, gen, out, now_ms);
+        }
+    }
+
+    fn handleTlsRelayClientEvent(
+        self: *VlessServer,
+        w: *Worker,
+        slot: u32,
+        gen: u24,
+        ev: poller_mod.ReadyEvent,
+        now_ms: i64,
+    ) void {
+        const s = w.sessions.get(slot, gen) orelse return;
+        const layer = self.getSecurityLayer(slot);
+        const pool = &self.sec_pool.?;
+
+        if (ev.readable or ev.eof) {
+            while (s.lifecycle.canReadSource(.client_to_target)) {
+                const handle = w.pool.acquire() orelse break;
+                const r = layer.read(pool, s.client_fd, w.pool.slice(handle)) catch {
+                    w.pool.release(handle) catch {};
+                    self.abortSession(w, slot, gen);
+                    return;
+                };
+                switch (r) {
+                    .data => |n| {
+                        const act = s.lifecycle.onDataRead(.client_to_target, handle, n) catch {
+                            w.pool.release(handle) catch {};
+                            self.abortSession(w, slot, gen);
+                            return;
+                        };
+                        if (act.unregister_source_read) {
+                            w.setInterest(slot, gen, .client, .{ .read = false, .write = s.client_interest.write });
+                        }
+                        const out = duplex_pump.pumpWrite(sys, s.target_fd, .client_to_target, &s.lifecycle, &w.pool);
+                        self.applyTlsTargetWriteOutcome(w, slot, gen, out, now_ms);
+                        if (w.sessions.get(slot, gen) == null or self.states[slot] != .relay_tls_tcp) return;
+                    },
+                    .eof => {
+                        w.pool.release(handle) catch {};
+                        const eof_act = s.lifecycle.onSourceEof(.client_to_target, now_ms);
+                        if (eof_act.shutdown_dest_write and s.target_fd != sys.invalid_fd) {
+                            sys.shutdownWrite(s.target_fd);
+                        }
+                        if (eof_act.session_terminated) {
+                            self.beginTlsClose(w, slot, gen, now_ms);
+                            return;
+                        }
+                        w.setInterest(slot, gen, .client, .{ .read = false, .write = s.client_interest.write });
+                        break;
+                    },
+                    .want_read => {
+                        w.pool.release(handle) catch {};
+                        break;
+                    },
+                    .want_write => {
+                        w.pool.release(handle) catch {};
+                        w.setInterest(slot, gen, .client, .{ .read = s.client_interest.read, .write = true });
+                        break;
+                    },
+                }
+            }
+        }
+
+        if (w.sessions.get(slot, gen) == null or self.states[slot] != .relay_tls_tcp) return;
+        if (ev.writable) {
+            self.flushTlsTargetToClient(w, slot, gen, now_ms);
+        }
+    }
+
+    fn handleTlsRelayTargetEvent(
+        self: *VlessServer,
+        w: *Worker,
+        slot: u32,
+        gen: u24,
+        ev: poller_mod.ReadyEvent,
+        now_ms: i64,
+    ) void {
+        const s = w.sessions.get(slot, gen) orelse return;
+        if (ev.err) {
+            self.abortSession(w, slot, gen);
+            return;
+        }
+
+        if (ev.readable or ev.eof) {
+            if (s.lifecycle.canReadSource(.target_to_client)) {
+                const handle = w.pool.acquire() orelse {
+                    self.setTargetAuxInterest(w, slot, gen, .{ .read = false, .write = s.target_interest.write });
+                    return;
+                };
+                const res = sys.readSocket(s.target_fd, w.pool.slice(handle)) catch {
+                    w.pool.release(handle) catch {};
+                    self.abortSession(w, slot, gen);
+                    return;
+                };
+                switch (res) {
+                    .Ok => |n| {
+                        if (n == 0) {
+                            w.pool.release(handle) catch {};
+                            const eof_act = s.lifecycle.onSourceEof(.target_to_client, now_ms);
+                            if (eof_act.session_terminated) {
+                                self.beginTlsClose(w, slot, gen, now_ms);
+                                return;
+                            }
+                            self.setTargetAuxInterest(w, slot, gen, .{ .read = false, .write = s.target_interest.write });
+                        } else {
+                            const act = s.lifecycle.onDataRead(.target_to_client, handle, n) catch {
+                                w.pool.release(handle) catch {};
+                                self.abortSession(w, slot, gen);
+                                return;
+                            };
+                            if (act.unregister_source_read) {
+                                self.setTargetAuxInterest(w, slot, gen, .{ .read = false, .write = s.target_interest.write });
+                            }
+                            self.flushTlsTargetToClient(w, slot, gen, now_ms);
+                        }
+                    },
+                    .Eof => {
+                        w.pool.release(handle) catch {};
+                        const eof_act = s.lifecycle.onSourceEof(.target_to_client, now_ms);
+                        if (eof_act.session_terminated) {
+                            self.beginTlsClose(w, slot, gen, now_ms);
+                            return;
+                        }
+                        self.setTargetAuxInterest(w, slot, gen, .{ .read = false, .write = s.target_interest.write });
+                    },
+                    .WouldBlock => {
+                        w.pool.release(handle) catch {};
+                        if (ev.eof) {
+                            const eof_act = s.lifecycle.onSourceEof(.target_to_client, now_ms);
+                            if (eof_act.session_terminated) {
+                                self.beginTlsClose(w, slot, gen, now_ms);
+                                return;
+                            }
+                            self.setTargetAuxInterest(w, slot, gen, .{ .read = false, .write = s.target_interest.write });
+                        }
+                    },
+                    .Reset => {
+                        w.pool.release(handle) catch {};
+                        self.abortSession(w, slot, gen);
+                        return;
+                    },
+                }
+            }
+        }
+
+        if (w.sessions.get(slot, gen) == null or self.states[slot] != .relay_tls_tcp) return;
+        if (ev.writable) {
+            const out = duplex_pump.pumpWrite(sys, s.target_fd, .client_to_target, &s.lifecycle, &w.pool);
+            self.applyTlsTargetWriteOutcome(w, slot, gen, out, now_ms);
+        }
+    }
+
+    fn flushTlsTargetToClient(self: *VlessServer, w: *Worker, slot: u32, gen: u24, now_ms: i64) void {
+        const s = w.sessions.get(slot, gen) orelse return;
+        const layer = self.getSecurityLayer(slot);
+        const pool = &self.sec_pool.?;
+        const d_idx = @backingInt(tcp_lifecycle.Direction.target_to_client);
+
+        while (s.lifecycle.queues[d_idx].peek(&w.pool)) |slice| {
+            const wr = layer.write(pool, s.client_fd, slice) catch {
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            switch (wr) {
+                .written => |n| {
+                    if (n == 0) {
+                        self.abortSession(w, slot, gen);
+                        return;
+                    }
+                    const res = s.lifecycle.onDestWrite(.target_to_client, n) catch {
+                        self.abortSession(w, slot, gen);
+                        return;
+                    };
+                    if (res.consumed_handle) |h| w.pool.release(h) catch {};
+                    if (res.action.resume_source_read and s.target_fd != sys.invalid_fd) {
+                        self.setTargetAuxInterest(w, slot, gen, .{ .read = true, .write = s.target_interest.write });
+                    }
+                    if (res.action.session_terminated) {
+                        self.beginTlsClose(w, slot, gen, now_ms);
+                        return;
+                    }
+                    if (res.action.shutdown_dest_write) {
+                        self.beginTlsClose(w, slot, gen, now_ms);
+                        return;
+                    }
+                },
+                .want_write => {
+                    w.setInterest(slot, gen, .client, .{ .read = s.client_interest.read, .write = true });
+                    return;
+                },
+                .want_read => {
+                    w.setInterest(slot, gen, .client, .{ .read = true, .write = s.client_interest.write });
+                    return;
+                },
+            }
+        }
+        w.setInterest(slot, gen, .client, .{ .read = s.client_interest.read, .write = false });
+    }
+
+    fn applyTlsTargetWriteOutcome(
+        self: *VlessServer,
+        w: *Worker,
+        slot: u32,
+        gen: u24,
+        out: duplex_pump.PumpOutcome,
+        now_ms: i64,
+    ) void {
+        if (out.aborted) {
+            self.abortSession(w, slot, gen);
+            return;
+        }
+        if (out.terminated) {
+            self.beginTlsClose(w, slot, gen, now_ms);
+            return;
+        }
+        const s = w.sessions.get(slot, gen) orelse return;
+        if (out.resume_source_read) {
+            w.setInterest(slot, gen, .client, .{ .read = true, .write = s.client_interest.write });
+        }
+        if (out.want_dest_write) {
+            self.setTargetAuxInterest(w, slot, gen, .{ .read = s.target_interest.read, .write = true });
+        } else if (out.unregister_dest_write) {
+            self.setTargetAuxInterest(w, slot, gen, .{ .read = s.target_interest.read, .write = false });
+        }
+    }
+
+    fn setTargetAuxInterest(self: *VlessServer, w: *Worker, slot: u32, gen: u24, next: poller_mod.Interest) void {
+        const s = w.sessions.get(slot, gen) orelse return;
+        if (s.target_fd == sys.invalid_fd or s.target_interest == next) return;
+        w.poller.modify(s.target_fd, s.target_interest, next, .{
+            .kind = .udp_assoc,
+            .role = .target,
+            .gen = gen,
+            .slot = slot,
+        }) catch {
+            self.abortSession(w, slot, gen);
+            return;
+        };
+        s.target_interest = next;
+    }
+
+    fn handleUdpClientEvent(
+        self: *VlessServer,
+        w: *Worker,
+        slot: u32,
+        gen: u24,
+        ev: poller_mod.ReadyEvent,
+        now_ms: i64,
+    ) void {
+        const s = w.sessions.get(slot, gen) orelse return;
+        const layer = self.getSecurityLayer(slot);
+
+        if (ev.readable or ev.eof) {
+            var buf: [4096]u8 = undefined;
+            while (true) {
+                if (layer == .tls) {
+                    const r = layer.read(&self.sec_pool.?, s.client_fd, &buf) catch {
+                        self.abortSession(w, slot, gen);
+                        return;
+                    };
+                    switch (r) {
+                        .data => |n| self.feedUdpClientBytes(w, slot, gen, buf[0..n], now_ms),
+                        .eof => {
+                            self.beginTlsClose(w, slot, gen, now_ms);
+                            return;
+                        },
+                        .want_read => break,
+                        .want_write => {
+                            w.setInterest(slot, gen, .client, .{ .read = s.client_interest.read, .write = true });
+                            break;
+                        },
+                    }
+                } else {
+                    const r = sys.readSocket(s.client_fd, &buf) catch {
+                        self.abortSession(w, slot, gen);
+                        return;
+                    };
+                    switch (r) {
+                        .Ok => |n| {
+                            if (n == 0) {
+                                self.abortSession(w, slot, gen);
+                                return;
+                            }
+                            self.feedUdpClientBytes(w, slot, gen, buf[0..n], now_ms);
+                        },
+                        .Eof, .Reset => {
+                            self.abortSession(w, slot, gen);
+                            return;
+                        },
+                        .WouldBlock => {
+                            if (ev.eof) {
+                                self.abortSession(w, slot, gen);
+                                return;
+                            }
+                            break;
+                        },
+                    }
+                }
+                if (w.sessions.get(slot, gen) == null or self.states[slot] != .relay_udp) return;
+            }
+        }
+
+        if (w.sessions.get(slot, gen) == null or self.states[slot] != .relay_udp) return;
+        if (ev.writable) {
+            self.flushUdpToClient(w, slot, gen);
+        }
+    }
+
+    fn feedUdpClientBytes(self: *VlessServer, w: *Worker, slot: u32, gen: u24, data: []const u8, _: i64) void {
+        const ust = self.udp_table.get(self.udp_slot[slot], self.udp_gen[slot]) orelse {
+            self.abortSession(w, slot, gen);
+            return;
+        };
+        var off: usize = 0;
+        while (off < data.len) {
+            switch (ust.decoder.feed(data[off..])) {
+                .need_more => return,
+                .err => {
+                    self.abortSession(w, slot, gen);
+                    return;
+                },
+                .frame => |f| {
+                    off += f.consumed;
+                    _ = sys.sendTo(ust.udp_fd, f.payload, ust.target_sa.asSockAddr(), ust.target_sa.len) catch {};
+                },
+            }
+        }
+    }
+
+    fn handleUdpTargetEvent(
+        self: *VlessServer,
+        w: *Worker,
+        slot: u32,
+        gen: u24,
+        ev: poller_mod.ReadyEvent,
+        _: i64,
+    ) void {
+        if (!ev.readable) return;
+        const s = w.sessions.get(slot, gen) orelse return;
+        const ust = self.udp_table.get(self.udp_slot[slot], self.udp_gen[slot]) orelse return;
+
+        var dgram_buf: [vless_proto.MAX_UDP_PAYLOAD_LEN]u8 = undefined;
+        var count: usize = 0;
+        while (count < MAX_UDP_DATAGRAMS_PER_EVENT) : (count += 1) {
+            const rr = sys.recvFrom(ust.udp_fd, &dgram_buf) catch return;
+            switch (rr) {
+                .Ok => |ok| {
+                    const block_handle = w.pool.acquire() orelse continue;
+                    const frame_len = vless_proto.encodeUdpFrame(dgram_buf[0..ok.len], w.pool.slice(block_handle)) catch {
+                        w.pool.release(block_handle) catch {};
+                        continue;
+                    };
+                    _ = s.lifecycle.onDataRead(.target_to_client, block_handle, frame_len) catch {
+                        w.pool.release(block_handle) catch {};
+                        continue;
+                    };
+                },
+                .WouldBlock => break,
+                .Truncated => continue,
+            }
+        }
+        self.flushUdpToClient(w, slot, gen);
+    }
+
+    fn flushUdpToClient(self: *VlessServer, w: *Worker, slot: u32, gen: u24) void {
+        const s = w.sessions.get(slot, gen) orelse return;
+        const layer = self.getSecurityLayer(slot);
+        const d_idx = @backingInt(tcp_lifecycle.Direction.target_to_client);
+
+        while (s.lifecycle.queues[d_idx].peek(&w.pool)) |slice| {
+            if (layer == .tls) {
+                const wr = layer.write(&self.sec_pool.?, s.client_fd, slice) catch {
+                    self.abortSession(w, slot, gen);
+                    return;
+                };
+                switch (wr) {
+                    .written => |n| {
+                        const res = s.lifecycle.onDestWrite(.target_to_client, n) catch {
+                            self.abortSession(w, slot, gen);
+                            return;
+                        };
+                        if (res.consumed_handle) |h| w.pool.release(h) catch {};
+                    },
+                    .want_write => {
+                        w.setInterest(slot, gen, .client, .{ .read = s.client_interest.read, .write = true });
+                        return;
+                    },
+                    .want_read => {
+                        w.setInterest(slot, gen, .client, .{ .read = true, .write = s.client_interest.write });
+                        return;
+                    },
+                }
+            } else {
+                const wr = sys.writeSocket(s.client_fd, slice) catch {
+                    self.abortSession(w, slot, gen);
+                    return;
+                };
+                switch (wr) {
+                    .Ok => |n| {
+                        if (n == 0) {
+                            self.abortSession(w, slot, gen);
+                            return;
+                        }
+                        const res = s.lifecycle.onDestWrite(.target_to_client, n) catch {
+                            self.abortSession(w, slot, gen);
+                            return;
+                        };
+                        if (res.consumed_handle) |h| w.pool.release(h) catch {};
+                    },
+                    .WouldBlock => {
+                        w.setInterest(slot, gen, .client, .{ .read = s.client_interest.read, .write = true });
+                        return;
+                    },
+                    .BrokenPipe, .Reset => {
+                        self.abortSession(w, slot, gen);
+                        return;
+                    },
+                }
+            }
+        }
+        w.setInterest(slot, gen, .client, .{ .read = s.client_interest.read, .write = false });
+    }
+
+    fn processDnsResults(
+        self: *VlessServer,
+        w: *Worker,
+        results: []const dns_resolver.DnsResult,
+        now_ms: i64,
+    ) void {
+        for (results) |res| {
+            const slot: u32 = @truncate(res.user_data);
+            const gen: u24 = @truncate(res.user_data >> 32);
+            if (w.sessions.get(slot, gen) == null) {
+                if (slot < self.pending_dns.len) self.pending_dns[slot] = null;
+                continue;
+            }
+            const pending = self.pending_dns[slot] orelse continue;
+            if (pending.gen != gen) continue;
+
+            if (res.status == .resolved and res.addr_count > 0) {
+                const ep: address.Endpoint = switch (res.addrs[0]) {
+                    .ipv4 => |ip| .{ .addr = .{ .ipv4 = ip }, .port = pending.port },
+                    .ipv6 => |ip| .{ .addr = .{ .ipv6 = ip }, .port = pending.port },
+                };
+                self.pending_dns[slot] = null;
+                self.connectTarget(w, slot, gen, ep, now_ms);
+            } else if (res.status == .resolved and res.addr_count == 0 and !pending.tried_fallback) {
+                self.pending_dns[slot].?.tried_fallback = true;
+                const next_qtype: dns_resolver.RecordType = if (res.qtype == .a) .aaaa else .a;
+                if (self.dns) |*resolver| {
+                    _ = resolver.resolveUser(pending.domain.slice(), next_qtype, now_ms, res.user_data) catch {
+                        self.pending_dns[slot] = null;
+                        self.abortSession(w, slot, gen);
+                    };
+                }
+            } else {
+                self.pending_dns[slot] = null;
+                self.abortSession(w, slot, gen);
+            }
+        }
+    }
+
+    fn storePending(self: *VlessServer, w: *Worker, slot: u32, gen: u24, data: []const u8) bool {
+        _ = self;
+        if (data.len == 0) return true;
+        const s = w.sessions.get(slot, gen) orelse return false;
+        const hs = w.handshakes.get(s.handshake_slot, s.handshake_gen) orelse return false;
+        if (data.len > hs.pending_buf.len) return false;
+        @memcpy(hs.pending_buf[0..data.len], data);
+        hs.pending_len = @intCast(data.len);
+        return true;
+    }
+};
+
+fn isAuthorizedUuid(users: []const [16]u8, candidate: [16]u8) bool {
+    var matched: u8 = 0;
+    for (users) |u| {
+        if (vless_proto.eqlUuid(u, candidate)) matched |= 1;
+    }
+    return matched != 0;
+}
+
+pub const OutboundState = enum {
+    idle,
+    connecting,
+    tls_handshake,
+    sending_req,
+    reading_resp,
+    ready,
+    closing_tls,
+    closed,
+};
+
+/// Non-blocking VLESS v0 outbound connection state machine (Raw TCP or TLS).
+pub const VlessOutboundConn = struct {
+    fd: sys.Fd = sys.invalid_fd,
+    interest: poller_mod.Interest = .{},
+    sec: SecurityLayer = .plain,
+    state: OutboundState = .idle,
+    req_buf: [vless_proto.MAX_REQUEST_LEN]u8 = undefined,
+    req_len: usize = 0,
+    req_off: usize = 0,
+    resp_buf: [2]u8 = undefined,
+    resp_len: usize = 0,
+
+    pub fn startConnect(
+        self: *VlessOutboundConn,
+        pool: ?*SecurityPool,
+        poller: *poller_mod.Poller,
+        token: poller_mod.EventToken,
+        target_ep: address.Endpoint,
+        cmd: vless_proto.Command,
+        opts: VlessOutboundOptions,
+    ) !void {
+        const srv_info = l4_tcp.endpointToSockAddr(opts.server_addr) orelse return VlessAdapterError.InvalidServerAddress;
+        const req_slice = try vless_proto.encodeRequest(&self.req_buf, .{
+            .uuid = opts.uuid,
+            .command = cmd,
+            .endpoint = target_ep,
+        });
+        self.req_len = req_slice.len;
+        self.req_off = 0;
+        self.resp_len = 0;
+
+        const fd = try sys.createNonBlockingTcpSocket(srv_info.family);
+        errdefer sys.closeSocket(fd);
+        try l4_tcp.applyDirectOptions(fd, opts.direct_opts);
+        sys.setTcpNoDelay(fd, true) catch {};
+
+        const conn_res = try sys.connectNonBlocking(fd, srv_info.sa.asSockAddr(), srv_info.sa.len);
+        self.fd = fd;
+
+        if (conn_res == .InProgress) {
+            try poller.register(fd, .{ .write = true }, token);
+            self.interest = .{ .write = true };
+            self.state = .connecting;
+        } else {
+            try self.onTcpConnected(pool, poller, token, opts);
+        }
+    }
+
+    pub fn deinit(self: *VlessOutboundConn, pool: ?*SecurityPool, poller: *poller_mod.Poller) void {
+        if (self.sec == .tls) {
+            if (pool) |p| self.sec.deinit(p);
+            self.sec = .plain;
+        }
+        if (self.fd != sys.invalid_fd) {
+            poller.unregister(self.fd, self.interest);
+            sys.closeSocket(self.fd);
+            self.fd = sys.invalid_fd;
+        }
+        self.interest = .{};
+        self.state = .closed;
+    }
+
+    pub fn stepHandshakeOrSetup(
+        self: *VlessOutboundConn,
+        pool: ?*SecurityPool,
+        poller: *poller_mod.Poller,
+        token: poller_mod.EventToken,
+        opts: VlessOutboundOptions,
+        now_ms: i64,
+    ) !OutboundState {
+        switch (self.state) {
+            .connecting => {
+                const ok = sys.getSocketError(self.fd) catch false;
+                if (!ok) return error.ConnectionRefused;
+                try self.onTcpConnected(pool, poller, token, opts);
+                return self.state;
+            },
+            .tls_handshake => {
+                try self.driveTlsHandshake(pool, poller, token);
+                return self.state;
+            },
+            .sending_req => {
+                try self.driveSendReq(pool, poller, token);
+                return self.state;
+            },
+            .reading_resp => {
+                try self.driveReadResp(pool, poller, token);
+                return self.state;
+            },
+            .closing_tls => {
+                _ = try self.stepClose(pool, poller, token, now_ms);
+                return self.state;
+            },
+            else => return self.state,
+        }
+    }
+
+    pub fn read(self: *VlessOutboundConn, pool: ?*SecurityPool, out: []u8) !security.ReadStep {
+        return switch (self.sec) {
+            .plain, .bypass_direct => self.sec.read(undefined, self.fd, out),
+            .tls => self.sec.read(pool.?, self.fd, out),
+        };
+    }
+
+    pub fn write(self: *VlessOutboundConn, pool: ?*SecurityPool, data: []const u8) !security.WriteStep {
+        return switch (self.sec) {
+            .plain, .bypass_direct => self.sec.write(undefined, self.fd, data),
+            .tls => self.sec.write(pool.?, self.fd, data),
+        };
+    }
+
+    pub fn stepClose(
+        self: *VlessOutboundConn,
+        pool: ?*SecurityPool,
+        poller: *poller_mod.Poller,
+        token: poller_mod.EventToken,
+        now_ms: i64,
+    ) !bool {
+        if (self.sec != .tls) {
+            self.deinit(pool, poller);
+            return true;
+        }
+        self.state = .closing_tls;
+        const p = pool orelse {
+            self.deinit(pool, poller);
+            return true;
+        };
+        const cs = self.sec.closeNotifyStep(p, now_ms) catch {
+            self.deinit(pool, poller);
+            return true;
+        };
+        switch (cs) {
+            .closed, .timed_out => {
+                self.deinit(pool, poller);
+                return true;
+            },
+            .want_read => {
+                try self.setInterest(poller, token, .{ .read = true, .write = false });
+                return false;
+            },
+            .want_write => {
+                try self.setInterest(poller, token, .{ .read = false, .write = true });
+                return false;
+            },
+        }
+    }
+
+    fn onTcpConnected(
+        self: *VlessOutboundConn,
+        pool: ?*SecurityPool,
+        poller: *poller_mod.Poller,
+        token: poller_mod.EventToken,
+        opts: VlessOutboundOptions,
+    ) !void {
+        if (opts.tls.enabled) {
+            const p = pool orelse return VlessAdapterError.TlsDisabled;
+            const sni = opts.tls.sni orelse switch (opts.server_addr.addr) {
+                .domain => |d| d.slice(),
+                else => null,
+            };
+            self.sec = try SecurityLayer.initTlsClient(p, .{
+                .server_name = sni,
+                .alpn_protocols = opts.tls.alpn_protocols,
+                .ca_bundle_path = opts.tls.ca_bundle_path,
+                .ca_bundle_pem = opts.tls.ca_bundle_pem,
+                .use_system_ca = opts.tls.use_system_ca,
+                .bio = .{ .fd = self.fd },
+            });
+            self.state = .tls_handshake;
+            try self.driveTlsHandshake(pool, poller, token);
+        } else {
+            self.sec = .plain;
+            self.state = .sending_req;
+            try self.driveSendReq(pool, poller, token);
+        }
+    }
+
+    fn driveTlsHandshake(
+        self: *VlessOutboundConn,
+        pool: ?*SecurityPool,
+        poller: *poller_mod.Poller,
+        token: poller_mod.EventToken,
+    ) !void {
+        const hs = try self.sec.handshakeStep(pool.?);
+        switch (hs) {
+            .want_read => try self.setInterest(poller, token, .{ .read = true, .write = false }),
+            .want_write => try self.setInterest(poller, token, .{ .read = false, .write = true }),
+            .complete => {
+                self.state = .sending_req;
+                try self.driveSendReq(pool, poller, token);
+            },
+        }
+    }
+
+    fn driveSendReq(
+        self: *VlessOutboundConn,
+        pool: ?*SecurityPool,
+        poller: *poller_mod.Poller,
+        token: poller_mod.EventToken,
+    ) !void {
+        while (self.req_off < self.req_len) {
+            const wr = try self.write(pool, self.req_buf[self.req_off..self.req_len]);
+            switch (wr) {
+                .written => |n| {
+                    if (n == 0) return error.BrokenPipe;
+                    self.req_off += n;
+                },
+                .want_write => {
+                    try self.setInterest(poller, token, .{ .read = false, .write = true });
+                    return;
+                },
+                .want_read => {
+                    try self.setInterest(poller, token, .{ .read = true, .write = false });
+                    return;
+                },
+            }
+        }
+        self.state = .reading_resp;
+        try self.driveReadResp(pool, poller, token);
+    }
+
+    fn driveReadResp(
+        self: *VlessOutboundConn,
+        pool: ?*SecurityPool,
+        poller: *poller_mod.Poller,
+        token: poller_mod.EventToken,
+    ) !void {
+        while (self.resp_len < 2) {
+            const rr = try self.read(pool, self.resp_buf[self.resp_len..]);
+            switch (rr) {
+                .data => |n| {
+                    self.resp_len += n;
+                    switch (vless_proto.parseResponse(self.resp_buf[0..self.resp_len])) {
+                        .need_more => continue,
+                        .err => return error.InvalidVlessResponse,
+                        .done => {
+                            self.state = .ready;
+                            try self.setInterest(poller, token, .{ .read = true, .write = false });
+                            return;
+                        },
+                    }
+                },
+                .eof => return error.UnexpectedEof,
+                .want_read => {
+                    try self.setInterest(poller, token, .{ .read = true, .write = false });
+                    return;
+                },
+                .want_write => {
+                    try self.setInterest(poller, token, .{ .read = false, .write = true });
+                    return;
+                },
+            }
+        }
+    }
+
+    fn setInterest(
+        self: *VlessOutboundConn,
+        poller: *poller_mod.Poller,
+        token: poller_mod.EventToken,
+        next: poller_mod.Interest,
+    ) !void {
+        if (self.fd == sys.invalid_fd or self.interest == next) return;
+        if (self.interest.read or self.interest.write) {
+            try poller.modify(self.fd, self.interest, next, token);
+        } else {
+            try poller.register(self.fd, next, token);
+        }
+        self.interest = next;
+    }
+};
+
+/// L4 TCP listener forwarding accepted connections through a VLESS outbound server.
+pub const VlessForwardServer = struct {
+    allocator: std.mem.Allocator,
+    worker: Worker,
+    target: address.Endpoint,
+    opts: VlessOutboundOptions,
+    sec_pool: ?SecurityPool,
+    conns: []VlessOutboundConn,
+    gens: []u24,
+    active_flags: []bool,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        listener_fd: sys.Fd,
+        target: address.Endpoint,
+        cfg: WorkerConfig,
+        opts: VlessOutboundOptions,
+    ) !VlessForwardServer {
+        switch (opts.server_addr.addr) {
+            .ipv4, .ipv6 => {},
+            .domain => return VlessAdapterError.InvalidServerAddress,
+        }
+        if (opts.tls.enabled and !security_pool.tls_enabled) return security.SecurityError.TlsDisabled;
+
+        var worker = try Worker.init(allocator, listener_fd, cfg);
+        errdefer worker.deinit(allocator);
+
+        var sec_pool: ?SecurityPool = null;
+        if (opts.tls.enabled) {
+            sec_pool = try SecurityPool.initFromBudgets(allocator, cfg.budgets);
+        }
+        errdefer if (sec_pool) |*p| p.deinit();
+
+        const cap: usize = cfg.budgets.tcp_sessions;
+        const conns = try allocator.alloc(VlessOutboundConn, cap);
+        errdefer allocator.free(conns);
+        @memset(conns, .{});
+
+        const gens = try allocator.alloc(u24, cap);
+        errdefer allocator.free(gens);
+        @memset(gens, 0);
+
+        const active_flags = try allocator.alloc(bool, cap);
+        errdefer allocator.free(active_flags);
+        @memset(active_flags, false);
+
+        return .{
+            .allocator = allocator,
+            .worker = worker,
+            .target = target,
+            .opts = opts,
+            .sec_pool = sec_pool,
+            .conns = conns,
+            .gens = gens,
+            .active_flags = active_flags,
+        };
+    }
+
+    pub fn deinit(self: *VlessForwardServer) void {
+        for (self.active_flags, 0..) |act, idx| {
+            if (act) {
+                const slot: u32 = @intCast(idx);
+                self.conns[slot].deinit(if (self.sec_pool) |*p| p else null, &self.worker.poller);
+                self.active_flags[slot] = false;
+            }
+        }
+        self.allocator.free(self.active_flags);
+        self.allocator.free(self.gens);
+        self.allocator.free(self.conns);
+        if (self.sec_pool) |*p| p.deinit();
+        self.worker.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn step(self: *VlessForwardServer, max_wait_ms: ?i64) !usize {
+        return self.worker.stepWithHandler(max_wait_ms, self);
+    }
+
+    pub fn onTick(self: *VlessForwardServer, w: *Worker, _: i64) void {
+        for (self.active_flags, 0..) |act, idx| {
+            if (!act) continue;
+            const slot: u32 = @intCast(idx);
+            if (w.sessions.get(slot, self.gens[slot]) == null) {
+                self.conns[slot].deinit(if (self.sec_pool) |*p| p else null, &w.poller);
+                self.active_flags[slot] = false;
+            }
+        }
+    }
+
+    pub fn onAccept(self: *VlessForwardServer, w: *Worker, client_fd: sys.Fd, _: sys.SockAddr, now_ms: i64) void {
+        sys.setTcpNoDelay(client_fd, true) catch {};
+        const handle = w.acceptSession(client_fd, sys.invalid_fd, .handshake, now_ms) catch {
+            sys.closeSocket(client_fd);
+            return;
+        };
+        const slot = handle.slot;
+        self.gens[slot] = handle.gen;
+        self.conns[slot] = .{};
+        self.active_flags[slot] = true;
+        w.setInterest(slot, handle.gen, .client, .{ .read = false, .write = false });
+
+        const token: poller_mod.EventToken = .{ .kind = .udp_assoc, .role = .target, .gen = handle.gen, .slot = slot };
+        const pool_ptr: ?*SecurityPool = if (self.sec_pool) |*p| p else null;
+        self.conns[slot].startConnect(pool_ptr, &w.poller, token, self.target, .tcp, self.opts) catch {
+            self.abortForward(w, slot, handle.gen);
+            return;
+        };
+        if (self.conns[slot].state == .ready) {
+            w.cancelDeadline(slot, 0);
+            w.setInterest(slot, handle.gen, .client, .{ .read = true, .write = false });
+        }
+    }
+
+    pub fn onHandshakeEvent(self: *VlessForwardServer, w: *Worker, slot: u32, gen: u24, ev: poller_mod.ReadyEvent, now_ms: i64) void {
+        const s = w.sessions.get(slot, gen) orelse return;
+        const conn = &self.conns[slot];
+        if (conn.state != .ready) return;
+        const pool_ptr: ?*SecurityPool = if (self.sec_pool) |*p| p else null;
+
+        if (ev.readable or ev.eof) {
+            if (s.lifecycle.canReadSource(.client_to_target)) {
+                const h = w.pool.acquire() orelse {
+                    w.setInterest(slot, gen, .client, .{ .read = false, .write = s.client_interest.write });
+                    return;
+                };
+                const rr = sys.readSocket(s.client_fd, w.pool.slice(h)) catch {
+                    w.pool.release(h) catch {};
+                    self.abortForward(w, slot, gen);
+                    return;
+                };
+                switch (rr) {
+                    .Ok => |n| {
+                        if (n == 0) {
+                            w.pool.release(h) catch {};
+                            const act = s.lifecycle.onSourceEof(.client_to_target, now_ms);
+                            if (act.session_terminated) {
+                                self.beginForwardClose(w, slot, gen, now_ms);
+                                return;
+                            }
+                            w.setInterest(slot, gen, .client, .{ .read = false, .write = s.client_interest.write });
+                        } else {
+                            _ = s.lifecycle.onDataRead(.client_to_target, h, n) catch {
+                                w.pool.release(h) catch {};
+                                self.abortForward(w, slot, gen);
+                                return;
+                            };
+                            self.flushClientToOutbound(w, slot, gen, pool_ptr, now_ms);
+                        }
+                    },
+                    .Eof => {
+                        w.pool.release(h) catch {};
+                        const act = s.lifecycle.onSourceEof(.client_to_target, now_ms);
+                        if (act.session_terminated) {
+                            self.beginForwardClose(w, slot, gen, now_ms);
+                            return;
+                        }
+                        w.setInterest(slot, gen, .client, .{ .read = false, .write = s.client_interest.write });
+                    },
+                    .WouldBlock => {
+                        w.pool.release(h) catch {};
+                        if (ev.eof) {
+                            const act = s.lifecycle.onSourceEof(.client_to_target, now_ms);
+                            if (act.session_terminated) {
+                                self.beginForwardClose(w, slot, gen, now_ms);
+                                return;
+                            }
+                            w.setInterest(slot, gen, .client, .{ .read = false, .write = s.client_interest.write });
+                        }
+                    },
+                    .Reset => {
+                        w.pool.release(h) catch {};
+                        self.abortForward(w, slot, gen);
+                        return;
+                    },
+                }
+            }
+        }
+        if (w.sessions.get(slot, gen) == null) return;
+        if (ev.writable) {
+            const out = duplex_pump.pumpWrite(sys, s.client_fd, .target_to_client, &s.lifecycle, &w.pool);
+            if (out.aborted or out.terminated) {
+                self.beginForwardClose(w, slot, gen, now_ms);
+                return;
+            }
+            if (out.want_dest_write) {
+                w.setInterest(slot, gen, .client, .{ .read = s.client_interest.read, .write = true });
+            } else if (out.unregister_dest_write) {
+                w.setInterest(slot, gen, .client, .{ .read = s.client_interest.read, .write = false });
+            }
+        }
+    }
+
+    pub fn onAuxEvent(self: *VlessForwardServer, w: *Worker, ev: poller_mod.ReadyEvent, now_ms: i64) void {
+        const slot = ev.token.slot;
+        const gen = ev.token.gen;
+        if (slot >= self.conns.len) return;
+        const s = w.sessions.get(slot, gen) orelse return;
+        if (ev.err) {
+            self.abortForward(w, slot, gen);
+            return;
+        }
+        const conn = &self.conns[slot];
+        const pool_ptr: ?*SecurityPool = if (self.sec_pool) |*p| p else null;
+        const token: poller_mod.EventToken = .{ .kind = .udp_assoc, .role = .target, .gen = gen, .slot = slot };
+
+        if (conn.state != .ready) {
+            const st = conn.stepHandshakeOrSetup(pool_ptr, &w.poller, token, self.opts, now_ms) catch {
+                self.abortForward(w, slot, gen);
+                return;
+            };
+            if (st == .ready) {
+                w.cancelDeadline(slot, 0);
+                w.setInterest(slot, gen, .client, .{ .read = true, .write = false });
+            } else if (st == .closed) {
+                self.abortForward(w, slot, gen);
+            }
+            return;
+        }
+
+        if (ev.readable or ev.eof) {
+            while (s.lifecycle.canReadSource(.target_to_client)) {
+                const h = w.pool.acquire() orelse break;
+                const rr = conn.read(pool_ptr, w.pool.slice(h)) catch {
+                    w.pool.release(h) catch {};
+                    self.abortForward(w, slot, gen);
+                    return;
+                };
+                switch (rr) {
+                    .data => |n| {
+                        _ = s.lifecycle.onDataRead(.target_to_client, h, n) catch {
+                            w.pool.release(h) catch {};
+                            self.abortForward(w, slot, gen);
+                            return;
+                        };
+                        const out = duplex_pump.pumpWrite(sys, s.client_fd, .target_to_client, &s.lifecycle, &w.pool);
+                        if (out.aborted or out.terminated) {
+                            self.beginForwardClose(w, slot, gen, now_ms);
+                            return;
+                        }
+                        if (out.want_dest_write) {
+                            w.setInterest(slot, gen, .client, .{ .read = s.client_interest.read, .write = true });
+                        }
+                    },
+                    .eof => {
+                        w.pool.release(h) catch {};
+                        const act = s.lifecycle.onSourceEof(.target_to_client, now_ms);
+                        if (act.shutdown_dest_write) sys.shutdownWrite(s.client_fd);
+                        if (act.session_terminated) {
+                            self.beginForwardClose(w, slot, gen, now_ms);
+                            return;
+                        }
+                        conn.setInterest(&w.poller, token, .{ .read = false, .write = conn.interest.write }) catch {};
+                        break;
+                    },
+                    .want_read => {
+                        w.pool.release(h) catch {};
+                        break;
+                    },
+                    .want_write => {
+                        w.pool.release(h) catch {};
+                        conn.setInterest(&w.poller, token, .{ .read = conn.interest.read, .write = true }) catch {};
+                        break;
+                    },
+                }
+            }
+        }
+        if (ev.writable and conn.state == .ready) {
+            self.flushClientToOutbound(w, slot, gen, pool_ptr, now_ms);
+        }
+    }
+
+    fn flushClientToOutbound(
+        self: *VlessForwardServer,
+        w: *Worker,
+        slot: u32,
+        gen: u24,
+        pool_ptr: ?*SecurityPool,
+        now_ms: i64,
+    ) void {
+        const s = w.sessions.get(slot, gen) orelse return;
+        const conn = &self.conns[slot];
+        const token: poller_mod.EventToken = .{ .kind = .udp_assoc, .role = .target, .gen = gen, .slot = slot };
+        const d_idx = @backingInt(tcp_lifecycle.Direction.client_to_target);
+
+        while (s.lifecycle.queues[d_idx].peek(&w.pool)) |slice| {
+            const wr = conn.write(pool_ptr, slice) catch {
+                self.abortForward(w, slot, gen);
+                return;
+            };
+            switch (wr) {
+                .written => |n| {
+                    const res = s.lifecycle.onDestWrite(.client_to_target, n) catch {
+                        self.abortForward(w, slot, gen);
+                        return;
+                    };
+                    if (res.consumed_handle) |h| w.pool.release(h) catch {};
+                    if (res.action.resume_source_read) {
+                        w.setInterest(slot, gen, .client, .{ .read = true, .write = s.client_interest.write });
+                    }
+                    if (res.action.session_terminated) {
+                        self.beginForwardClose(w, slot, gen, now_ms);
+                        return;
+                    }
+                },
+                .want_write => {
+                    conn.setInterest(&w.poller, token, .{ .read = conn.interest.read, .write = true }) catch {};
+                    return;
+                },
+                .want_read => {
+                    conn.setInterest(&w.poller, token, .{ .read = true, .write = conn.interest.write }) catch {};
+                    return;
+                },
+            }
+        }
+        conn.setInterest(&w.poller, token, .{ .read = conn.interest.read, .write = false }) catch {};
+    }
+
+    fn beginForwardClose(self: *VlessForwardServer, w: *Worker, slot: u32, gen: u24, now_ms: i64) void {
+        const conn = &self.conns[slot];
+        const pool_ptr: ?*SecurityPool = if (self.sec_pool) |*p| p else null;
+        const token: poller_mod.EventToken = .{ .kind = .udp_assoc, .role = .target, .gen = gen, .slot = slot };
+        const done = conn.stepClose(pool_ptr, &w.poller, token, now_ms) catch true;
+        if (done) {
+            self.active_flags[slot] = false;
+            w.closeSession(slot, gen);
+        } else {
+            w.armDeadline(slot, 0, now_ms + security_pool.CLOSE_NOTIFY_TIMEOUT_MS);
+        }
+    }
+
+    fn abortForward(self: *VlessForwardServer, w: *Worker, slot: u32, gen: u24) void {
+        const pool_ptr: ?*SecurityPool = if (self.sec_pool) |*p| p else null;
+        self.conns[slot].deinit(pool_ptr, &w.poller);
+        self.active_flags[slot] = false;
+        w.closeSession(slot, gen);
+    }
+};
