@@ -35,9 +35,49 @@ pub fn build(b: *std.Build) void {
         .link_libc = link_libc,
     });
 
+    const core_module = b.addModule("virm", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = link_libc,
+    });
+    const cli_module = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = link_libc,
+        .imports = &.{.{ .name = "virm", .module = core_module }},
+    });
+    const tests_module = b.createModule(.{
+        .root_source_file = b.path("tests/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = link_libc,
+        .imports = &.{.{ .name = "virm", .module = core_module }},
+    });
+
+    const exe = b.addExecutable(.{
+        .name = "virm",
+        .root_module = cli_module,
+    });
+    b.installArtifact(exe);
+
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
+
+    const run_step = b.step("run", "Run the virm proxy server");
+    run_step.dependOn(&run_cmd.step);
+
     const sys_tests = b.addTest(.{ .root_module = sys_module });
     const address_tests = b.addTest(.{ .root_module = address_module });
     const config_tests = b.addTest(.{ .root_module = config_module });
+    const core_tests = b.addTest(.{ .root_module = core_module });
+    const cli_tests = b.addTest(.{ .root_module = cli_module });
+    const integration_tests = b.addTest(.{ .root_module = tests_module });
 
     const linux_core_check = b.step(
         "linux-core-check",
@@ -48,47 +88,10 @@ pub fn build(b: *std.Build) void {
     linux_core_check.dependOn(&config_tests.step);
 
     const test_step = b.step("test", "Run unit and integration tests");
-    const run_sys_tests = b.addRunArtifact(sys_tests);
-    const run_address_tests = b.addRunArtifact(address_tests);
-    const run_config_tests = b.addRunArtifact(config_tests);
-    test_step.dependOn(&run_sys_tests.step);
-    test_step.dependOn(&run_address_tests.step);
-    test_step.dependOn(&run_config_tests.step);
-
-    if (os_tag == .macos) {
-        const core_module = b.addModule("virm", .{
-            .root_source_file = b.path("src/root.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-            .link_libc = link_libc,
-        });
-        const cli_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-            .imports = &.{.{ .name = "virm", .module = core_module }},
-        });
-
-        const exe = b.addExecutable(.{
-            .name = "virm",
-            .root_module = cli_module,
-        });
-        b.installArtifact(exe);
-
-        const run_cmd = b.addRunArtifact(exe);
-        run_cmd.step.dependOn(b.getInstallStep());
-        run_cmd.addPassthruArgs();
-
-        const run_step = b.step("run", "Run the SOCKS5 proxy server");
-        run_step.dependOn(&run_cmd.step);
-
-        const core_tests = b.addTest(.{ .root_module = core_module });
-        const cli_tests = b.addTest(.{ .root_module = cli_module });
-        const run_core_tests = b.addRunArtifact(core_tests);
-        const run_cli_tests = b.addRunArtifact(cli_tests);
-        test_step.dependOn(&run_core_tests.step);
-        test_step.dependOn(&run_cli_tests.step);
-    }
+    test_step.dependOn(&b.addRunArtifact(sys_tests).step);
+    test_step.dependOn(&b.addRunArtifact(address_tests).step);
+    test_step.dependOn(&b.addRunArtifact(config_tests).step);
+    test_step.dependOn(&b.addRunArtifact(core_tests).step);
+    test_step.dependOn(&b.addRunArtifact(cli_tests).step);
+    test_step.dependOn(&b.addRunArtifact(integration_tests).step);
 }

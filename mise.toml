@@ -45,11 +45,11 @@ run = "zig build test -Doptimize=ReleaseSafe --summary all"
 
 [tasks.fmt]
 description = "Format Zig source and build files"
-run = "zig fmt src build.zig build.zig.zon"
+run = "zig fmt src tests build.zig build.zig.zon"
 
 [tasks.fmt-check]
 description = "Check formatting of Zig source and build files"
-run = "zig fmt --check src build.zig build.zig.zon"
+run = "zig fmt --check src tests build.zig build.zig.zon"
 
 [tasks.check]
 description = "Run formatting, Debug tests, ReleaseSafe tests and build in order"
@@ -61,10 +61,28 @@ run = [
 ]
 
 [tasks.cross-check]
-description = "Cross-compile platform and core modules for all 4 Linux targets (pure Zig, no libc)"
+description = "Cross-compile full virm binary for all 4 Linux targets (ReleaseSmall & ReleaseSafe stripped) and verify size budgets"
 run = """
+set -euo pipefail
 for target in x86_64-linux-musl aarch64-linux-musl arm-linux-musleabihf mipsel-linux-musleabi; do
-  echo "Checking $target..."
-  zig build linux-core-check -Dtarget="$target" -Doptimize=ReleaseSafe
+  echo "Building $target (ReleaseSmall, stripped)..."
+  zig build -Dtarget="$target" -Doptimize=ReleaseSmall -Dstrip=true
+  small_bytes=$(wc -c < zig-out/bin/virm)
+  small_kib=$(( (small_bytes + 1023) / 1024 ))
+  echo "  $target ReleaseSmall: ${small_bytes} bytes (${small_kib} KiB)"
+  if [ "$small_bytes" -gt $((500 * 1024)) ]; then
+    echo "ERROR: $target ReleaseSmall exceeds 500 KiB (${small_bytes} bytes)" >&2
+    exit 1
+  fi
+
+  echo "Building $target (ReleaseSafe, stripped)..."
+  zig build -Dtarget="$target" -Doptimize=ReleaseSafe -Dstrip=true
+  safe_bytes=$(wc -c < zig-out/bin/virm)
+  safe_kib=$(( (safe_bytes + 1023) / 1024 ))
+  echo "  $target ReleaseSafe: ${safe_bytes} bytes (${safe_kib} KiB)"
+  if [ "$safe_bytes" -gt $((900 * 1024)) ]; then
+    echo "ERROR: $target ReleaseSafe exceeds 900 KiB (${safe_bytes} bytes)" >&2
+    exit 1
+  fi
 done
 """

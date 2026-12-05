@@ -134,6 +134,10 @@ pub fn WorkerType(comptime Sys: type) type {
         }
 
         pub fn step(self: *Self, max_wait_ms: ?i64) !usize {
+            return self.stepWithHandler(max_wait_ms, .{});
+        }
+
+        pub fn stepWithHandler(self: *Self, max_wait_ms: ?i64, handler: anytype) !usize {
             const now_ms = Sys.monotonicMs();
             const eff_timeout = self.computeTimeoutMs(now_ms, max_wait_ms);
 
@@ -142,7 +146,7 @@ pub fn WorkerType(comptime Sys: type) type {
             const post_ms = Sys.monotonicMs();
 
             for (events[0..n]) |ev| {
-                self.dispatchEvent(ev, post_ms);
+                self.dispatchEvent(ev, post_ms, handler);
             }
 
             self.drainWaitQueue(post_ms);
@@ -213,6 +217,10 @@ pub fn WorkerType(comptime Sys: type) type {
         }
 
         pub fn startReplyFlush(self: *Self, slot: u32, gen: u24, reply: []const u8, now_ms: i64) void {
+            self.startReplyFlushWithHandler(slot, gen, reply, now_ms, .{});
+        }
+
+        pub fn startReplyFlushWithHandler(self: *Self, slot: u32, gen: u24, reply: []const u8, now_ms: i64, handler: anytype) void {
             const s = self.sessions.get(slot, gen) orelse return;
             const hs = self.handshakes.get(s.handshake_slot, s.handshake_gen) orelse {
                 self.closeSession(slot, gen);
@@ -227,7 +235,42 @@ pub fn WorkerType(comptime Sys: type) type {
             hs.reply_offset = 0;
             s.phase = .flushing_reply;
 
-            self.flushReplyState(slot, gen, now_ms);
+            self.flushReplyState(slot, gen, now_ms, handler);
+        }
+
+        pub fn attachTarget(self: *Self, slot: u32, gen: u24, target_fd: Sys.Fd, interest: Interest) !void {
+            const s = self.sessions.get(slot, gen) orelse return error.InvalidSession;
+            self.detachTarget(slot, gen);
+            if (target_fd != Sys.invalid_fd) {
+                if (interest.read or interest.write) {
+                    try self.poller.register(target_fd, interest, .{
+                        .kind = .tcp_session,
+                        .role = .target,
+                        .gen = gen,
+                        .slot = slot,
+                    });
+                }
+                s.target_fd = target_fd;
+                s.target_interest = interest;
+            }
+        }
+
+        pub fn detachTarget(self: *Self, slot: u32, gen: u24) void {
+            const s = self.sessions.get(slot, gen) orelse return;
+            if (s.target_fd != Sys.invalid_fd) {
+                self.poller.unregister(s.target_fd, s.target_interest);
+                Sys.closeSocket(s.target_fd);
+                s.target_fd = Sys.invalid_fd;
+                s.target_interest = .{};
+            }
+        }
+
+        pub fn armDeadline(self: *Self, slot: u32, kind_idx: u32, deadline_ms: i64) void {
+            self.deadlines.arm(deadlineId(slot, kind_idx), deadline_ms);
+        }
+
+        pub fn cancelDeadline(self: *Self, slot: u32, kind_idx: u32) void {
+            self.deadlines.cancel(deadlineId(slot, kind_idx));
         }
 
         pub fn closeSession(self: *Self, slot: u32, gen: u24) void {
@@ -262,15 +305,27 @@ pub fn WorkerType(comptime Sys: type) type {
             self.sessions.release(slot, gen) catch {};
         }
 
-        fn acceptLoop(self: *Self, now_ms: i64) void {
+        fn handlerDecl(comptime Handler: type, comptime name: []const u8) bool {
+            const T = switch (@typeInfo(Handler)) {
+                .pointer => |p| p.child,
+                else => Handler,
+            };
+            return @hasDecl(T, name);
+        }
+
+        fn acceptLoop(self: *Self, now_ms: i64, handler: anytype) void {
             while (true) {
                 const res = Sys.acceptNonBlocking(self.listener_fd) catch return;
                 switch (res) {
                     .Ok => |acc| {
-                        _ = self.acceptSession(acc.fd, Sys.invalid_fd, .handshake, now_ms) catch {
-                            Sys.closeSocket(acc.fd);
-                            continue;
-                        };
+                        if (comptime handlerDecl(@TypeOf(handler), "onAccept")) {
+                            handler.onAccept(self, acc.fd, acc.addr, now_ms);
+                        } else {
+                            _ = self.acceptSession(acc.fd, Sys.invalid_fd, .handshake, now_ms) catch {
+                                Sys.closeSocket(acc.fd);
+                                continue;
+                            };
+                        }
                     },
                     .WouldBlock => return,
                     .Aborted => continue,
@@ -278,11 +333,11 @@ pub fn WorkerType(comptime Sys: type) type {
             }
         }
 
-        fn dispatchEvent(self: *Self, ev: ReadyEvent, now_ms: i64) void {
+        fn dispatchEvent(self: *Self, ev: ReadyEvent, now_ms: i64, handler: anytype) void {
             if (ev.token.kind == .listener) {
                 if (ev.fd) |f| if (f != self.listener_fd) return;
                 if (ev.token.gen != self.listener_gen) return;
-                self.acceptLoop(now_ms);
+                self.acceptLoop(now_ms, handler);
                 return;
             }
 
@@ -305,28 +360,36 @@ pub fn WorkerType(comptime Sys: type) type {
                 .relay => self.handleRelayEvent(ev.token.slot, ev.token.gen, ev.token.role, ev, now_ms),
                 .flushing_reply => {
                     if (ev.token.role == .client and ev.writable) {
-                        self.flushReplyState(ev.token.slot, ev.token.gen, now_ms);
+                        self.flushReplyState(ev.token.slot, ev.token.gen, now_ms, handler);
                     }
                 },
                 .connecting => {
                     if (ev.token.role == .target and ev.writable) {
                         const ok = Sys.getSocketError(s.target_fd) catch false;
-                        if (!ok) {
-                            self.closeSession(ev.token.slot, ev.token.gen);
-                            return;
+                        if (comptime handlerDecl(@TypeOf(handler), "onConnectComplete")) {
+                            handler.onConnectComplete(self, ev.token.slot, ev.token.gen, ok, now_ms);
+                        } else {
+                            if (!ok) {
+                                self.closeSession(ev.token.slot, ev.token.gen);
+                                return;
+                            }
+                            self.enterRelay(ev.token.slot, ev.token.gen);
                         }
-                        self.enterRelay(ev.token.slot, ev.token.gen);
                     }
                 },
                 .handshake => {
-                    if (ev.token.role == .client and ev.eof and !ev.readable) {
-                        self.closeSession(ev.token.slot, ev.token.gen);
+                    if (ev.token.role == .client) {
+                        if (comptime handlerDecl(@TypeOf(handler), "onHandshakeEvent")) {
+                            handler.onHandshakeEvent(self, ev.token.slot, ev.token.gen, ev, now_ms);
+                        } else if (ev.eof and !ev.readable) {
+                            self.closeSession(ev.token.slot, ev.token.gen);
+                        }
                     }
                 },
             }
         }
 
-        fn flushReplyState(self: *Self, slot: u32, gen: u24, now_ms: i64) void {
+        fn flushReplyState(self: *Self, slot: u32, gen: u24, now_ms: i64, handler: anytype) void {
             const s = self.sessions.get(slot, gen) orelse return;
             const hs = self.handshakes.get(s.handshake_slot, s.handshake_gen) orelse {
                 self.closeSession(slot, gen);
@@ -335,8 +398,12 @@ pub fn WorkerType(comptime Sys: type) type {
             const outcome = duplex_pump.flushReply(Sys, s.client_fd, hs.reply_buf[0..hs.reply_len], &hs.reply_offset);
             switch (outcome) {
                 .done => {
-                    self.setInterest(slot, gen, .client, .{ .read = true, .write = false });
-                    self.enterRelay(slot, gen);
+                    if (comptime handlerDecl(@TypeOf(handler), "onReplyFlushed")) {
+                        handler.onReplyFlushed(self, slot, gen, now_ms);
+                    } else {
+                        self.setInterest(slot, gen, .client, .{ .read = true, .write = false });
+                        self.enterRelay(slot, gen);
+                    }
                 },
                 .would_block => {
                     self.setInterest(slot, gen, .client, .{ .read = s.client_interest.read, .write = true });
@@ -346,7 +413,7 @@ pub fn WorkerType(comptime Sys: type) type {
             }
         }
 
-        fn enterRelay(self: *Self, slot: u32, gen: u24) void {
+        pub fn enterRelay(self: *Self, slot: u32, gen: u24) void {
             const s = self.sessions.get(slot, gen) orelse return;
             self.deadlines.cancel(deadlineId(slot, 0));
             if (s.handshake_gen != 0) {
@@ -382,7 +449,7 @@ pub fn WorkerType(comptime Sys: type) type {
             }
         }
 
-        fn applyPumpOutcome(self: *Self, slot: u32, gen: u24, dir: Direction, out: duplex_pump.PumpOutcome) void {
+        pub fn applyPumpOutcome(self: *Self, slot: u32, gen: u24, dir: Direction, out: duplex_pump.PumpOutcome) void {
             if (out.aborted or out.terminated) {
                 self.closeSession(slot, gen);
                 return;
@@ -424,7 +491,7 @@ pub fn WorkerType(comptime Sys: type) type {
             }
         }
 
-        fn setInterest(self: *Self, slot: u32, gen: u24, role: EventRole, next: Interest) void {
+        pub fn setInterest(self: *Self, slot: u32, gen: u24, role: EventRole, next: Interest) void {
             const s = self.sessions.get(slot, gen) orelse return;
             const fd = if (role == .client) s.client_fd else s.target_fd;
             const prev_ptr = if (role == .client) &s.client_interest else &s.target_interest;
@@ -577,7 +644,7 @@ test "WorkerType(MockSys) deterministic reply-write WouldBlock and HandshakeTabl
         .fd = 10,
         .token = .{ .kind = .tcp_session, .role = .client, .gen = h.gen, .slot = h.slot },
         .writable = true,
-    }, 1010);
+    }, 1010, .{});
 
     try std.testing.expectEqual(SessionPhase.relay, w.sessions.get(h.slot, h.gen).?.phase);
     try std.testing.expectEqual(@as(u32, 0), w.handshakes.activeCount());
