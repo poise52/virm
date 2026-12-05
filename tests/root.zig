@@ -6,6 +6,7 @@ pub const dns_test = @import("dns_test.zig");
 pub const udp_test = @import("udp_test.zig");
 pub const socks5_test = @import("socks5_test.zig");
 pub const l4_tcp_test = @import("l4_tcp_test.zig");
+pub const tls_test = @import("tls_test.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -15,4 +16,5 @@ test {
     std.testing.refAllDecls(udp_test);
     std.testing.refAllDecls(socks5_test);
     std.testing.refAllDecls(l4_tcp_test);
+    std.testing.refAllDecls(tls_test);
 }
