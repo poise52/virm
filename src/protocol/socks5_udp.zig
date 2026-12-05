@@ -1,35 +1,20 @@
 //! SOCKS5 UDP Datagram Codec (RFC 1928 Section 7)
 //!
-//! Encapsulates and parses SOCKS5 UDP request/response datagrams:
-//! +----+------+------+----------+----------+----------+
-//! |RSV | FRAG | ATYP | DST.ADDR | DST.PORT |   DATA   |
-//! +----+------+------+----------+----------+----------+
-//! | 2  |  1   |  1   | Variable |    2     | Variable |
-//! +----+------+------+----------+----------+----------+
-//!
-//! All operations are zero-allocation: parsed `TargetEndpoint` owns its address,
-//! while `payload` borrows the input slice with datagram lifetime.
+//! Encapsulates and parses `[RSV(2)][FRAG(1)][ATYP][DST.ADDR][DST.PORT][DATA]`
+//! without heap allocation: `endpoint` owns its address and `payload` borrows the input slice.
 
 const std = @import("std");
-const socks5 = @import("socks5.zig");
-pub const TargetAddress = socks5.TargetAddress;
-pub const TargetEndpoint = socks5.TargetEndpoint;
-pub const AddressType = socks5.AddressType;
+const address = @import("../core/address.zig");
 
-/// Minimum possible SOCKS5 UDP header length across all supported address types
-/// (Domain with 1-byte name: 2 RSV + 1 FRAG + 1 ATYP + 1 len + 1 domain + 2 Port = 8 bytes).
+pub const Endpoint = address.Endpoint;
+pub const Address = address.Address;
+pub const AddressType = address.Socks5Atyp;
+
 pub const MIN_HEADER_LEN: usize = 8;
-
-/// Minimum possible SOCKS5 UDP header length for IPv4 (2 RSV + 1 FRAG + 1 ATYP + 4 IP + 2 Port = 10 bytes).
 pub const IPV4_HEADER_LEN: usize = 10;
-
-/// Minimum possible SOCKS5 UDP header length for IPv6 (2 RSV + 1 FRAG + 1 ATYP + 16 IP + 2 Port = 22 bytes).
 pub const IPV6_HEADER_LEN: usize = 22;
-
-/// Maximum possible SOCKS5 UDP header length (Domain with 255-byte name: 2 RSV + 1 FRAG + 1 ATYP + 1 len + 255 domain + 2 Port = 262 bytes).
 pub const MAX_HEADER_LEN: usize = 262;
 
-/// Strongly-typed UDP codec errors.
 pub const UdpCodecError = error{
     InvalidReserved,
     UnsupportedAddressType,
@@ -38,145 +23,77 @@ pub const UdpCodecError = error{
     BufferTooSmall,
 };
 
-/// Strongly-typed SOCKS5 UDP packet representation.
 pub const UdpPacket = struct {
-    endpoint: TargetEndpoint,
+    endpoint: Endpoint,
     payload: []const u8,
     frag: u8 = 0,
 };
 
-/// Result of parsing an atomic SOCKS5 UDP datagram.
 pub const UdpParseResult = union(enum) {
     packet: UdpPacket,
     fragment_dropped: u8,
 };
 
 /// Returns the exact wire header length for a given destination endpoint.
-pub fn headerLen(endpoint: TargetEndpoint) usize {
-    return switch (endpoint.address) {
-        .ipv4 => 10,
-        .ipv6 => 22,
-        .domain => |d| 7 + @as(usize, d.len),
+pub fn headerLen(endpoint: Endpoint) usize {
+    return 3 + endpoint.socks5WireLen();
+}
+
+/// Parses an atomic SOCKS5 UDP datagram without heap allocation.
+pub fn parse(datagram: []const u8) UdpCodecError!UdpParseResult {
+    if (datagram.len < 4) return error.TruncatedHeader;
+    if (datagram[0] != 0 or datagram[1] != 0) return error.InvalidReserved;
+
+    // Fragment reassembly is unsupported; drop non-zero FRAG per RFC 1928.
+    const frag = datagram[2];
+    if (frag != 0) return .{ .fragment_dropped = frag };
+
+    const dec = Endpoint.decodeSocks5(datagram[3..]) catch |err| switch (err) {
+        error.UnexpectedEof => return error.TruncatedHeader,
+        error.InvalidLength => return error.InvalidDomainLength,
+        error.UnsupportedAddressType => return error.UnsupportedAddressType,
+        error.BufferTooSmall, error.InvalidAddress, error.InvalidPort => unreachable,
+    };
+
+    return .{
+        .packet = .{
+            .endpoint = dec.endpoint,
+            .payload = datagram[3 + dec.consumed ..],
+            .frag = frag,
+        },
     };
 }
 
-/// Parses an atomic SOCKS5 UDP datagram from `datagram`.
-/// Zero-allocation: `endpoint` owns its address representation, `payload` borrows from `datagram`.
-pub fn parse(datagram: []const u8) UdpCodecError!UdpParseResult {
-    // 1. Minimum sanity check for RSV + FRAG + ATYP
-    if (datagram.len < 4) return error.TruncatedHeader;
-
-    // 2. Validate Reserved bytes (must be 0x0000)
-    if (datagram[0] != 0 or datagram[1] != 0) {
-        return error.InvalidReserved;
-    }
-
-    // 3. Check fragment number. Virm does not reassemble fragments; drop if FRAG != 0.
-    const frag = datagram[2];
-    if (frag != 0) {
-        return .{ .fragment_dropped = frag };
-    }
-
-    // 4. Parse address type and endpoint
-    const atyp = datagram[3];
-    switch (atyp) {
-        @backingInt(AddressType.ipv4) => {
-            if (datagram.len < 10) return error.TruncatedHeader;
-            var ip: [4]u8 = undefined;
-            @memcpy(&ip, datagram[4..8]);
-            const port = std.mem.readInt(u16, datagram[8..10][0..2], .big);
-            return .{
-                .packet = .{
-                    .endpoint = TargetEndpoint.initIpv4(ip, port),
-                    .payload = datagram[10..],
-                    .frag = frag,
-                },
-            };
-        },
-        @backingInt(AddressType.ipv6) => {
-            if (datagram.len < 22) return error.TruncatedHeader;
-            var ip: [16]u8 = undefined;
-            @memcpy(&ip, datagram[4..20]);
-            const port = std.mem.readInt(u16, datagram[20..22][0..2], .big);
-            return .{
-                .packet = .{
-                    .endpoint = TargetEndpoint.initIpv6(ip, port),
-                    .payload = datagram[22..],
-                    .frag = frag,
-                },
-            };
-        },
-        @backingInt(AddressType.domain) => {
-            if (datagram.len < 5) return error.TruncatedHeader;
-            const dlen: usize = datagram[4];
-            if (dlen == 0) return error.InvalidDomainLength;
-            const hdr_total = 5 + dlen + 2;
-            if (datagram.len < hdr_total) return error.TruncatedHeader;
-            const domain_slice = datagram[5 .. 5 + dlen];
-            const dn = TargetAddress.DomainName.init(domain_slice) catch return error.InvalidDomainLength;
-            const port_off = 5 + dlen;
-            const port = std.mem.readInt(u16, datagram[port_off .. port_off + 2][0..2], .big);
-            return .{
-                .packet = .{
-                    .endpoint = .{
-                        .address = .{ .domain = dn },
-                        .port = port,
-                    },
-                    .payload = datagram[hdr_total..],
-                    .frag = frag,
-                },
-            };
-        },
-        else => {
-            return error.UnsupportedAddressType;
-        },
-    }
-}
-
-/// Encapsulates a destination endpoint, payload, and optional fragment number into a SOCKS5 UDP datagram.
-/// Pre-checks buffer capacity: on error.BufferTooSmall, no bytes are written to `out`.
-pub fn encode(endpoint: TargetEndpoint, payload: []const u8, frag: u8, out: []u8) UdpCodecError!usize {
+/// Encapsulates endpoint, payload, and fragment number into `out`.
+/// On `error.BufferTooSmall`, no bytes are written to `out`.
+pub fn encode(endpoint: Endpoint, payload: []const u8, frag: u8, out: []u8) UdpCodecError!usize {
     const hdr_size = headerLen(endpoint);
     const total_size = hdr_size + payload.len;
-    if (out.len < total_size) {
-        return error.BufferTooSmall;
-    }
+    if (out.len < total_size) return error.BufferTooSmall;
 
     out[0] = 0;
     out[1] = 0;
     out[2] = frag;
-
-    switch (endpoint.address) {
-        .ipv4 => |ip| {
-            out[3] = @backingInt(AddressType.ipv4);
-            @memcpy(out[4..8], &ip);
-            std.mem.writeInt(u16, out[8..10][0..2], endpoint.port, .big);
-        },
-        .ipv6 => |ip| {
-            out[3] = @backingInt(AddressType.ipv6);
-            @memcpy(out[4..20], &ip);
-            std.mem.writeInt(u16, out[20..22][0..2], endpoint.port, .big);
-        },
-        .domain => |d| {
-            out[3] = @backingInt(AddressType.domain);
-            out[4] = d.len;
-            const dlen: usize = d.len;
-            @memcpy(out[5 .. 5 + dlen], d.slice());
-            const port_off = 5 + dlen;
-            std.mem.writeInt(u16, out[port_off .. port_off + 2][0..2], endpoint.port, .big);
-        },
-    }
-
+    const written = endpoint.encodeSocks5(out[3..]) catch return error.BufferTooSmall;
+    std.debug.assert(3 + written == hdr_size);
     @memcpy(out[hdr_size..total_size], payload);
     return total_size;
 }
 
-// ============================================================================
-// Comprehensive Unit Tests
-// ============================================================================
+fn epIpv4(ip: [4]u8, port: u16) Endpoint {
+    return .{ .addr = .{ .ipv4 = ip }, .port = port };
+}
+
+fn epIpv6(ip: [16]u8, port: u16) Endpoint {
+    return .{ .addr = .{ .ipv6 = ip }, .port = port };
+}
+
+fn epDomain(name: []const u8, port: u16) !Endpoint {
+    return .{ .addr = .{ .domain = try address.DomainName.init(name) }, .port = port };
+}
 
 test "socks5_udp: IPv4 datagram round-trip encode and parse" {
-    const ep = TargetEndpoint.initIpv4([_]u8{ 127, 0, 0, 1 }, 5353);
+    const ep = epIpv4(.{ 127, 0, 0, 1 }, 5353);
     const payload = "DNS_QUERY_PAYLOAD";
     var buf: [128]u8 = undefined;
 
@@ -196,7 +113,7 @@ test "socks5_udp: IPv4 datagram round-trip encode and parse" {
 
 test "socks5_udp: IPv6 datagram round-trip encode and parse" {
     const ipv6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
-    const ep = TargetEndpoint.initIpv6(ipv6, 8080);
+    const ep = epIpv6(ipv6, 8080);
     const payload = "IPV6_UDP_PAYLOAD_TEST";
     var buf: [128]u8 = undefined;
 
@@ -215,7 +132,7 @@ test "socks5_udp: IPv6 datagram round-trip encode and parse" {
 }
 
 test "socks5_udp: Domain datagram round-trip with empty payload" {
-    const ep = try TargetEndpoint.initDomain("ntp.example.com", 123);
+    const ep = try epDomain("ntp.example.com", 123);
     const payload = "";
     var buf: [128]u8 = undefined;
 
@@ -225,7 +142,7 @@ test "socks5_udp: Domain datagram round-trip with empty payload" {
     const parsed = try parse(buf[0..encoded_len]);
     switch (parsed) {
         .packet => |pkt| {
-            try std.testing.expectEqualStrings("ntp.example.com", pkt.endpoint.address.domain.slice());
+            try std.testing.expectEqualStrings("ntp.example.com", pkt.endpoint.addr.domain.slice());
             try std.testing.expectEqual(@as(u16, 123), pkt.endpoint.port);
             try std.testing.expectEqualStrings("", pkt.payload);
         },
@@ -236,7 +153,7 @@ test "socks5_udp: Domain datagram round-trip with empty payload" {
 test "socks5_udp: maximum allowable 255-byte domain" {
     var domain_buf: [255]u8 = undefined;
     @memset(&domain_buf, 'a');
-    const ep = try TargetEndpoint.initDomain(&domain_buf, 443);
+    const ep = try epDomain(&domain_buf, 443);
     const payload = "DATA";
     var buf: [512]u8 = undefined;
 
@@ -246,7 +163,7 @@ test "socks5_udp: maximum allowable 255-byte domain" {
     const parsed = try parse(buf[0..encoded_len]);
     switch (parsed) {
         .packet => |pkt| {
-            try std.testing.expectEqualStrings(&domain_buf, pkt.endpoint.address.domain.slice());
+            try std.testing.expectEqualStrings(&domain_buf, pkt.endpoint.addr.domain.slice());
             try std.testing.expectEqual(@as(u16, 443), pkt.endpoint.port);
             try std.testing.expectEqualStrings("DATA", pkt.payload);
         },
@@ -265,7 +182,7 @@ test "socks5_udp: wire fixtures for IPv4, IPv6, and Domain" {
     const parsed_ipv4 = try parse(&wire_ipv4);
     switch (parsed_ipv4) {
         .packet => |p| {
-            try std.testing.expectEqual(TargetEndpoint.initIpv4([_]u8{ 10, 0, 0, 1 }, 80), p.endpoint);
+            try std.testing.expectEqual(epIpv4(.{ 10, 0, 0, 1 }, 80), p.endpoint);
             try std.testing.expectEqualStrings("PING", p.payload);
         },
         .fragment_dropped => return error.TestUnexpectedResult,
@@ -285,7 +202,7 @@ test "socks5_udp: wire fixtures for IPv4, IPv6, and Domain" {
         .packet => |p| {
             var expected_ip: [16]u8 = @splat(0);
             expected_ip[15] = 1;
-            try std.testing.expectEqual(TargetEndpoint.initIpv6(expected_ip, 53), p.endpoint);
+            try std.testing.expectEqual(epIpv6(expected_ip, 53), p.endpoint);
             try std.testing.expectEqual(@as(usize, 0), p.payload.len);
         },
         .fragment_dropped => return error.TestUnexpectedResult,
@@ -302,7 +219,7 @@ test "socks5_udp: wire fixtures for IPv4, IPv6, and Domain" {
     const parsed_domain = try parse(&wire_domain);
     switch (parsed_domain) {
         .packet => |p| {
-            try std.testing.expectEqualStrings("one.one", p.endpoint.address.domain.slice());
+            try std.testing.expectEqualStrings("one.one", p.endpoint.addr.domain.slice());
             try std.testing.expectEqual(@as(u16, 53), p.endpoint.port);
             try std.testing.expectEqualStrings("REQ", p.payload);
         },
@@ -356,7 +273,7 @@ test "socks5_udp: short domain fixtures with len 1 and 2 and empty payload" {
     const wire_dom1 = [_]u8{ 0x00, 0x00, 0x00, 0x03, 1, 'a', 0x00, 53 };
     try std.testing.expect(MIN_HEADER_LEN <= wire_dom1.len);
     const parsed1 = (try parse(&wire_dom1)).packet;
-    try std.testing.expectEqualStrings("a", parsed1.endpoint.address.domain.slice());
+    try std.testing.expectEqualStrings("a", parsed1.endpoint.addr.domain.slice());
     try std.testing.expectEqual(@as(u16, 53), parsed1.endpoint.port);
     try std.testing.expectEqual(@as(usize, 0), parsed1.payload.len);
 
@@ -368,7 +285,7 @@ test "socks5_udp: short domain fixtures with len 1 and 2 and empty payload" {
     // 2-byte domain: wire header is 9 bytes
     const wire_dom2 = [_]u8{ 0x00, 0x00, 0x00, 0x03, 2, 'a', 'b', 0x01, 0xbb }; // port 443
     const parsed2 = (try parse(&wire_dom2)).packet;
-    try std.testing.expectEqualStrings("ab", parsed2.endpoint.address.domain.slice());
+    try std.testing.expectEqualStrings("ab", parsed2.endpoint.addr.domain.slice());
     try std.testing.expectEqual(@as(u16, 443), parsed2.endpoint.port);
     try std.testing.expectEqual(@as(usize, 0), parsed2.payload.len);
 
@@ -423,7 +340,7 @@ test "socks5_udp: truncated header errors across all boundary slices including f
 }
 
 test "socks5_udp: encode pre-checks buffer capacity without partial write" {
-    const ep = TargetEndpoint.initIpv4([_]u8{ 127, 0, 0, 1 }, 80);
+    const ep = epIpv4(.{ 127, 0, 0, 1 }, 80);
     const payload = "1234567890";
     const needed = 10 + payload.len; // 20 bytes
 
@@ -464,14 +381,14 @@ test "socks5_udp: address ownership is independent of input buffer mutation" {
     @memset(raw_wire[5..12], 'z');
 
     // Parsed packet endpoint was copied and remains intact
-    try std.testing.expectEqualStrings("foo.bar", pkt.endpoint.address.domain.slice());
+    try std.testing.expectEqualStrings("foo.bar", pkt.endpoint.addr.domain.slice());
 }
 
 test "socks5_udp: review probe - every short output size preserves bytes for all address types" {
-    const endpoints = [_]TargetEndpoint{
-        TargetEndpoint.initIpv4([_]u8{ 127, 0, 0, 1 }, 0x1234),
-        TargetEndpoint.initIpv6(@splat(0xab), 0x1234),
-        try TargetEndpoint.initDomain("one.example", 0x1234),
+    const endpoints = [_]Endpoint{
+        epIpv4(.{ 127, 0, 0, 1 }, 0x1234),
+        epIpv6(@splat(0xab), 0x1234),
+        try epDomain("one.example", 0x1234),
     };
     var out: [100]u8 = undefined;
     for (endpoints) |ep| {
@@ -490,14 +407,14 @@ test "socks5_udp: review probe - owned address and explicitly borrowed payload" 
     const packet = (try parse(&wire)).packet;
     @memset(wire[5..8], 'z');
     wire[10] = 'X';
-    try std.testing.expectEqualStrings("a.b", packet.endpoint.address.domain.slice());
+    try std.testing.expectEqualStrings("a.b", packet.endpoint.addr.domain.slice());
     try std.testing.expectEqual(@as(u16, 0x1234), packet.endpoint.port);
     try std.testing.expectEqualStrings("XAY", packet.payload);
     try std.testing.expectEqual(wire[10..].ptr, packet.payload.ptr);
 }
 
 test "socks5_udp: review probe - pool wire capacity accounts for response header" {
-    const ep = TargetEndpoint.initIpv4([_]u8{ 127, 0, 0, 1 }, 53);
+    const ep = epIpv4(.{ 127, 0, 0, 1 }, 53);
     var payload: [16375]u8 = undefined;
     @memset(&payload, 'x');
     var output: [16384]u8 = undefined;

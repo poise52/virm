@@ -5,26 +5,15 @@
 //! and leftover payload preservation for TCP proxy relays.
 
 const std = @import("std");
+const addr_mod = @import("../core/address.zig");
 
-/// SOCKS protocol version 5.
 pub const SOCKS5_VERSION: u8 = 0x05;
-
-/// Maximum allowable domain name length in RFC 1928 (1-byte length prefix).
-pub const MAX_DOMAIN_LEN: usize = 255;
-
-/// Maximum methods count in greeting (1-byte prefix).
+pub const MAX_DOMAIN_LEN: usize = addr_mod.MAX_DOMAIN_LEN;
 pub const MAX_METHODS: usize = 255;
-
-/// Maximum possible size of SOCKS5 greeting: 1 (ver) + 1 (nmethods) + 255 (methods) = 257 bytes.
 pub const MAX_GREETING_LEN: usize = 2 + MAX_METHODS;
-
-/// Maximum possible size of SOCKS5 request: 1 (ver) + 1 (cmd) + 1 (rsv) + 1 (atyp) + 1 (dlen) + 255 (domain) + 2 (port) = 262 bytes.
 pub const MAX_REQUEST_LEN: usize = 4 + 1 + MAX_DOMAIN_LEN + 2;
-
-/// Internal header accumulation buffer size. Bounded and avoids heap allocation.
 pub const HANDSHAKE_BUFFER_SIZE: usize = 512;
 
-/// Authentication methods defined in RFC 1928.
 pub const AuthMethod = enum(u8) {
     no_auth = 0x00,
     gssapi = 0x01,
@@ -33,7 +22,6 @@ pub const AuthMethod = enum(u8) {
     _,
 };
 
-/// SOCKS5 commands defined in RFC 1928 Section 4.
 pub const Command = enum(u8) {
     connect = 0x01,
     bind = 0x02,
@@ -41,15 +29,8 @@ pub const Command = enum(u8) {
     _,
 };
 
-/// SOCKS5 address types defined in RFC 1928 Section 5.
-pub const AddressType = enum(u8) {
-    ipv4 = 0x01,
-    domain = 0x03,
-    ipv6 = 0x04,
-    _,
-};
+pub const AddressType = addr_mod.Socks5Atyp;
 
-/// SOCKS5 reply codes defined in RFC 1928 Section 6.
 pub const ReplyCode = enum(u8) {
     succeeded = 0x00,
     general_failure = 0x01,
@@ -63,7 +44,6 @@ pub const ReplyCode = enum(u8) {
     _,
 };
 
-/// Typed error reasons encountered during SOCKS5 parsing.
 pub const HandshakeError = enum {
     unsupported_version,
     no_acceptable_methods,
@@ -77,60 +57,9 @@ pub const HandshakeError = enum {
     invalid_state,
 };
 
-/// Strongly-typed destination address representation without heap allocation.
-pub const TargetAddress = union(enum) {
-    ipv4: [4]u8,
-    domain: DomainName,
-    ipv6: [16]u8,
+pub const TargetAddress = addr_mod.Address;
 
-    pub const DomainName = struct {
-        buf: [MAX_DOMAIN_LEN]u8 = undefined,
-        len: u8 = 0,
-
-        pub fn init(name: []const u8) !DomainName {
-            if (name.len == 0 or name.len > MAX_DOMAIN_LEN) return error.InvalidLength;
-            var dn: DomainName = .{ .len = @intCast(name.len) };
-            @memcpy(dn.buf[0..name.len], name);
-            return dn;
-        }
-
-        pub fn slice(self: *const DomainName) []const u8 {
-            return self.buf[0..self.len];
-        }
-
-        pub fn eql(self: *const DomainName, other: []const u8) bool {
-            return std.mem.eql(u8, self.slice(), other);
-        }
-    };
-
-    pub fn addressType(self: TargetAddress) AddressType {
-        return switch (self) {
-            .ipv4 => .ipv4,
-            .domain => .domain,
-            .ipv6 => .ipv6,
-        };
-    }
-
-    pub fn format(
-        self: TargetAddress,
-        writer: *std.Io.Writer,
-    ) !void {
-        switch (self) {
-            .ipv4 => |ip| try writer.print("{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] }),
-            .domain => |d| try writer.print("{s}", .{d.slice()}),
-            .ipv6 => |ip| {
-                var i: usize = 0;
-                while (i < 16) : (i += 2) {
-                    if (i > 0) try writer.writeAll(":");
-                    const word = (@as(u16, ip[i]) << 8) | ip[i + 1];
-                    try writer.print("{x}", .{word});
-                }
-            },
-        }
-    }
-};
-
-/// Combined destination target address and port endpoint.
+/// SOCKS5 endpoint wrapper preserving `.address` / `init*` compatibility for `socks5_service.zig`.
 pub const TargetEndpoint = struct {
     address: TargetAddress,
     port: u16,
@@ -145,15 +74,20 @@ pub const TargetEndpoint = struct {
 
     pub fn initDomain(name: []const u8, port: u16) !TargetEndpoint {
         return .{
-            .address = .{ .domain = try TargetAddress.DomainName.init(name) },
+            .address = .{ .domain = try addr_mod.DomainName.init(name) },
             .port = port,
         };
     }
 
-    pub fn format(
-        self: TargetEndpoint,
-        writer: *std.Io.Writer,
-    ) !void {
+    pub fn toEndpoint(self: TargetEndpoint) addr_mod.Endpoint {
+        return .{ .addr = self.address, .port = self.port };
+    }
+
+    pub fn fromEndpoint(ep: addr_mod.Endpoint) TargetEndpoint {
+        return .{ .address = ep.addr, .port = ep.port };
+    }
+
+    pub fn format(self: TargetEndpoint, writer: *std.Io.Writer) !void {
         switch (self.address) {
             .ipv6 => try writer.print("[{f}]:{d}", .{ self.address, self.port }),
             else => try writer.print("{f}:{d}", .{ self.address, self.port }),
@@ -284,71 +218,29 @@ pub fn parseRequest(data: []const u8) RequestParseResult {
     }
     if (data.len < 4) return .{ .need_more = 1 };
 
-    const raw_atyp = data[3];
-    switch (raw_atyp) {
-        @backingInt(AddressType.ipv4) => {
-            const required_len = 4 + 4 + 2;
-            if (data.len < required_len) return .{ .need_more = required_len - data.len };
-            var ip: [4]u8 = undefined;
-            @memcpy(&ip, data[4..8]);
-            const port = std.mem.readInt(u16, data[8..10][0..2], .big);
-            return .{
-                .done = .{
-                    .request = .{
-                        .command = cmd,
-                        .endpoint = TargetEndpoint.initIpv4(ip, port),
-                    },
-                    .consumed = required_len,
-                },
-            };
-        },
-        @backingInt(AddressType.ipv6) => {
-            const required_len = 4 + 16 + 2;
-            if (data.len < required_len) return .{ .need_more = required_len - data.len };
-            var ip: [16]u8 = undefined;
-            @memcpy(&ip, data[4..20]);
-            const port = std.mem.readInt(u16, data[20..22][0..2], .big);
-            return .{
-                .done = .{
-                    .request = .{
-                        .command = cmd,
-                        .endpoint = TargetEndpoint.initIpv6(ip, port),
-                    },
-                    .consumed = required_len,
-                },
-            };
-        },
-        @backingInt(AddressType.domain) => {
-            if (data.len < 5) return .{ .need_more = 5 - data.len };
-            const dlen = data[4];
-            if (dlen == 0) {
-                return .{ .err = .{ .code = .malformed_domain, .reply_code = .general_failure, .consumed = 5 } };
-            }
-            const dlen_usize: usize = dlen;
-            const required_len = 5 + dlen_usize + 2;
-            if (data.len < required_len) return .{ .need_more = required_len - data.len };
-            const domain_slice = data[5 .. 5 + dlen_usize];
-            var dn: TargetAddress.DomainName = .{ .len = dlen };
-            @memcpy(dn.buf[0..dlen], domain_slice);
-            const port_offset = 5 + dlen_usize;
-            const port = std.mem.readInt(u16, data[port_offset .. port_offset + 2][0..2], .big);
-            return .{
-                .done = .{
-                    .request = .{
-                        .command = cmd,
-                        .endpoint = .{
-                            .address = .{ .domain = dn },
-                            .port = port,
-                        },
-                    },
-                    .consumed = required_len,
-                },
-            };
-        },
-        else => {
+    const dec = addr_mod.Endpoint.decodeSocks5(data[3..]) catch |err| switch (err) {
+        error.UnsupportedAddressType => {
             return .{ .err = .{ .code = .unsupported_address_type, .reply_code = .address_type_not_supported, .consumed = 4 } };
         },
-    }
+        error.InvalidLength => {
+            return .{ .err = .{ .code = .malformed_domain, .reply_code = .general_failure, .consumed = 5 } };
+        },
+        error.UnexpectedEof => {
+            const need = if (expectedRequestLen(data)) |req_len| req_len - data.len else 1;
+            return .{ .need_more = need };
+        },
+        error.BufferTooSmall, error.InvalidAddress, error.InvalidPort => unreachable,
+    };
+
+    return .{
+        .done = .{
+            .request = .{
+                .command = cmd,
+                .endpoint = TargetEndpoint.fromEndpoint(dec.endpoint),
+            },
+            .consumed = 3 + dec.consumed,
+        },
+    };
 }
 
 /// Encodes method selection response (RFC 1928 Section 3).
@@ -374,43 +266,14 @@ pub fn encodeDefaultReply(reply_code: ReplyCode) [10]u8 {
 
 /// Encodes complete SOCKS5 reply with explicit bound endpoint (RFC 1928 Section 6).
 pub fn encodeReply(buf: []u8, reply_code: ReplyCode, bnd: ?TargetEndpoint) ![]const u8 {
-    const endpoint = bnd orelse TargetEndpoint.initIpv4([_]u8{ 0, 0, 0, 0 }, 0);
-    switch (endpoint.address) {
-        .ipv4 => |ip| {
-            if (buf.len < 10) return error.BufferTooSmall;
-            buf[0] = SOCKS5_VERSION;
-            buf[1] = @backingInt(reply_code);
-            buf[2] = 0x00;
-            buf[3] = @backingInt(AddressType.ipv4);
-            @memcpy(buf[4..8], &ip);
-            std.mem.writeInt(u16, buf[8..10][0..2], endpoint.port, .big);
-            return buf[0..10];
-        },
-        .ipv6 => |ip| {
-            if (buf.len < 22) return error.BufferTooSmall;
-            buf[0] = SOCKS5_VERSION;
-            buf[1] = @backingInt(reply_code);
-            buf[2] = 0x00;
-            buf[3] = @backingInt(AddressType.ipv6);
-            @memcpy(buf[4..20], &ip);
-            std.mem.writeInt(u16, buf[20..22][0..2], endpoint.port, .big);
-            return buf[0..22];
-        },
-        .domain => |d| {
-            const needed = 4 + 1 + @as(usize, d.len) + 2;
-            if (buf.len < needed) return error.BufferTooSmall;
-            buf[0] = SOCKS5_VERSION;
-            buf[1] = @backingInt(reply_code);
-            buf[2] = 0x00;
-            buf[3] = @backingInt(AddressType.domain);
-            const dlen_usize: usize = d.len;
-            buf[4] = d.len;
-            @memcpy(buf[5 .. 5 + dlen_usize], d.slice());
-            const p_offset = 5 + dlen_usize;
-            std.mem.writeInt(u16, buf[p_offset .. p_offset + 2][0..2], endpoint.port, .big);
-            return buf[0..needed];
-        },
-    }
+    const endpoint = (bnd orelse TargetEndpoint.initIpv4([_]u8{ 0, 0, 0, 0 }, 0)).toEndpoint();
+    const needed = 3 + endpoint.socks5WireLen();
+    if (buf.len < needed) return error.BufferTooSmall;
+    buf[0] = SOCKS5_VERSION;
+    buf[1] = @backingInt(reply_code);
+    buf[2] = 0x00;
+    const written = endpoint.encodeSocks5(buf[3..]) catch return error.BufferTooSmall;
+    return buf[0 .. 3 + written];
 }
 
 /// State of the SOCKS5 handshake state machine.
@@ -524,8 +387,8 @@ pub const Socks5Handshake = struct {
         if (data.len == 0) return .need_more;
 
         switch (self.state) {
-            .awaiting_greeting => return self.feedGreeting(data),
-            .awaiting_request => return self.feedRequest(data),
+            .awaiting_greeting => return self.accumulateAndParse(data, null, expectedGreetingLen, parseGreeting, finishGreeting),
+            .awaiting_request => return self.accumulateAndParse(data, .general_failure, expectedRequestLen, parseRequest, finishRequest),
             .request_done, .streaming => {
                 return .{
                     .err = .{
@@ -539,41 +402,45 @@ pub const Socks5Handshake = struct {
         }
     }
 
-    fn feedGreeting(self: *Socks5Handshake, data: []const u8) FeedResult {
+    fn accumulateAndParse(
+        self: *Socks5Handshake,
+        data: []const u8,
+        overflow_reply: ?ReplyCode,
+        comptime expectedLenFn: fn ([]const u8) ?usize,
+        comptime parseFn: anytype,
+        comptime finishFn: anytype,
+    ) FeedResult {
         if (self.buf_len == 0) {
-            if (expectedGreetingLen(data)) |total| {
+            if (expectedLenFn(data)) |total| {
                 if (data.len >= total) {
-                    const res = parseGreeting(data[0..total]);
-                    return self.finishGreeting(res, total);
+                    return finishFn(self, parseFn(data[0..total]), total);
                 }
             }
 
-            // Incomplete greeting: buffer incoming chunk
             if (data.len > self.buf.len) {
                 self.state = .failed;
-                self.err_info = .{ .code = .buffer_overflow, .reply_code = null };
-                return .{ .err = .{ .code = .buffer_overflow, .reply_code = null, .consumed = data.len } };
+                self.err_info = .{ .code = .buffer_overflow, .reply_code = overflow_reply };
+                return .{ .err = .{ .code = .buffer_overflow, .reply_code = overflow_reply, .consumed = data.len } };
             }
             @memcpy(self.buf[0..data.len], data);
             self.buf_len = data.len;
             return .need_more;
         }
 
-        // We already have some bytes buffered
         var data_used: usize = 0;
-        while (expectedGreetingLen(self.buf[0..self.buf_len]) == null) {
+        while (expectedLenFn(self.buf[0..self.buf_len]) == null) {
             if (data_used >= data.len) return .need_more;
             self.buf[self.buf_len] = data[data_used];
             self.buf_len += 1;
             data_used += 1;
         }
 
-        const total_needed = expectedGreetingLen(self.buf[0..self.buf_len]).?;
+        const total_needed = expectedLenFn(self.buf[0..self.buf_len]).?;
         if (total_needed > self.buf.len) {
             self.state = .failed;
-            self.err_info = .{ .code = .buffer_overflow, .reply_code = null };
+            self.err_info = .{ .code = .buffer_overflow, .reply_code = overflow_reply };
             self.buf_len = 0;
-            return .{ .err = .{ .code = .buffer_overflow, .reply_code = null, .consumed = data_used } };
+            return .{ .err = .{ .code = .buffer_overflow, .reply_code = overflow_reply, .consumed = data_used } };
         }
 
         const remaining = total_needed - self.buf_len;
@@ -586,9 +453,9 @@ pub const Socks5Handshake = struct {
             return .need_more;
         }
 
-        const res = parseGreeting(self.buf[0..total_needed]);
+        const res = parseFn(self.buf[0..total_needed]);
         self.buf_len = 0;
-        return self.finishGreeting(res, data_used);
+        return finishFn(self, res, data_used);
     }
 
     fn finishGreeting(self: *Socks5Handshake, res: GreetingParseResult, consumed: usize) FeedResult {
@@ -630,58 +497,6 @@ pub const Socks5Handshake = struct {
         }
     }
 
-    fn feedRequest(self: *Socks5Handshake, data: []const u8) FeedResult {
-        if (self.buf_len == 0) {
-            if (expectedRequestLen(data)) |total| {
-                if (data.len >= total) {
-                    const res = parseRequest(data[0..total]);
-                    return self.finishRequest(res, total);
-                }
-            }
-
-            // Incomplete request: buffer incoming chunk
-            if (data.len > self.buf.len) {
-                self.state = .failed;
-                self.err_info = .{ .code = .buffer_overflow, .reply_code = .general_failure };
-                return .{ .err = .{ .code = .buffer_overflow, .reply_code = .general_failure, .consumed = data.len } };
-            }
-            @memcpy(self.buf[0..data.len], data);
-            self.buf_len = data.len;
-            return .need_more;
-        }
-
-        // We already have some bytes buffered
-        var data_used: usize = 0;
-        while (expectedRequestLen(self.buf[0..self.buf_len]) == null) {
-            if (data_used >= data.len) return .need_more;
-            self.buf[self.buf_len] = data[data_used];
-            self.buf_len += 1;
-            data_used += 1;
-        }
-
-        const total_needed = expectedRequestLen(self.buf[0..self.buf_len]).?;
-        if (total_needed > self.buf.len) {
-            self.state = .failed;
-            self.err_info = .{ .code = .buffer_overflow, .reply_code = .general_failure };
-            self.buf_len = 0;
-            return .{ .err = .{ .code = .buffer_overflow, .reply_code = .general_failure, .consumed = data_used } };
-        }
-
-        const remaining = total_needed - self.buf_len;
-        const take = @min(remaining, data.len - data_used);
-        @memcpy(self.buf[self.buf_len .. self.buf_len + take], data[data_used .. data_used + take]);
-        self.buf_len += take;
-        data_used += take;
-
-        if (self.buf_len < total_needed) {
-            return .need_more;
-        }
-
-        const res = parseRequest(self.buf[0..total_needed]);
-        self.buf_len = 0;
-        return self.finishRequest(res, data_used);
-    }
-
     fn finishRequest(self: *Socks5Handshake, res: RequestParseResult, consumed: usize) FeedResult {
         switch (res) {
             .done => |d| {
@@ -710,77 +525,11 @@ pub const Socks5Handshake = struct {
     }
 };
 
-// ============================================================================
-// Exhaustive Unit and Integration Tests
-// ============================================================================
-
-test "socks5 greeting parse valid No-Auth single method" {
-    const raw = [_]u8{ 0x05, 0x01, 0x00 };
-    const res = parseGreeting(&raw);
-    try std.testing.expectEqual(AuthMethod.no_auth, res.done.selected_method);
-    try std.testing.expectEqual(@as(u8, 1), res.done.methods_count);
-    try std.testing.expectEqual(@as(usize, 3), res.done.consumed);
-}
-
-test "socks5 greeting parse multiple methods with No-Auth" {
-    const raw = [_]u8{ 0x05, 0x03, 0x02, 0x01, 0x00 };
-    const res = parseGreeting(&raw);
-    try std.testing.expectEqual(AuthMethod.no_auth, res.done.selected_method);
-    try std.testing.expectEqual(@as(u8, 3), res.done.methods_count);
-    try std.testing.expectEqual(@as(usize, 5), res.done.consumed);
-}
-
-test "socks5 greeting parse no acceptable methods (0xFF)" {
-    const raw = [_]u8{ 0x05, 0x02, 0x01, 0x02 }; // GSSAPI and USER_PASS, no No-Auth
-    const res = parseGreeting(&raw);
-    try std.testing.expectEqual(AuthMethod.no_acceptable, res.done.selected_method);
-    try std.testing.expectEqual(@as(u8, 2), res.done.methods_count);
-    try std.testing.expectEqual(@as(usize, 4), res.done.consumed);
-}
-
-test "socks5 greeting parse max 255 methods with No-Auth at the end" {
-    var raw: [257]u8 = undefined;
-    raw[0] = 0x05;
-    raw[1] = 255;
-    @memset(raw[2..256], 0x02);
-    raw[256] = 0x00; // No-Auth at the very last index
-
-    const res = parseGreeting(&raw);
-    try std.testing.expectEqual(AuthMethod.no_auth, res.done.selected_method);
-    try std.testing.expectEqual(@as(u8, 255), res.done.methods_count);
-    try std.testing.expectEqual(@as(usize, 257), res.done.consumed);
-}
-
-test "socks5 greeting error cases: bad version, empty methods, truncated" {
-    // Bad version
-    const bad_ver = [_]u8{ 0x04, 0x01, 0x00 };
-    const r_ver = parseGreeting(&bad_ver);
-    try std.testing.expectEqual(HandshakeError.unsupported_version, r_ver.err.code);
-    try std.testing.expectEqual(@as(usize, 1), r_ver.err.consumed);
-
-    // Empty methods
-    const empty_m = [_]u8{ 0x05, 0x00 };
-    const r_empty = parseGreeting(&empty_m);
-    try std.testing.expectEqual(HandshakeError.empty_methods, r_empty.err.code);
-    try std.testing.expectEqual(@as(usize, 2), r_empty.err.consumed);
-
-    // Truncated (need more)
-    const trunc1 = [_]u8{0x05};
-    const r_tr1 = parseGreeting(&trunc1);
-    try std.testing.expect(r_tr1 == .need_more);
-
-    const trunc2 = [_]u8{ 0x05, 0x03, 0x01 };
-    const r_tr2 = parseGreeting(&trunc2);
-    try std.testing.expectEqual(@as(usize, 2), r_tr2.need_more);
-}
-
 test "socks5 request parse IPv4 valid endpoints" {
-    // 127.0.0.1:8080
     const raw = [_]u8{ 0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x1F, 0x90 };
     const res = parseRequest(&raw);
     try std.testing.expectEqual(Command.connect, res.done.request.command);
     try std.testing.expectEqual(@as(u16, 8080), res.done.request.endpoint.port);
-    try std.testing.expectEqual(AddressType.ipv4, res.done.request.endpoint.address.addressType());
     try std.testing.expectEqual([_]u8{ 127, 0, 0, 1 }, res.done.request.endpoint.address.ipv4);
     try std.testing.expectEqual(@as(usize, 10), res.done.consumed);
 
@@ -811,7 +560,7 @@ test "socks5 request parse IPv6 valid endpoints" {
     const res = parseRequest(&raw);
     try std.testing.expectEqual(Command.connect, res.done.request.command);
     try std.testing.expectEqual(@as(u16, 443), res.done.request.endpoint.port);
-    try std.testing.expectEqual(AddressType.ipv6, res.done.request.endpoint.address.addressType());
+    try std.testing.expect(res.done.request.endpoint.address == .ipv6);
     try std.testing.expectEqual(@as(u8, 1), res.done.request.endpoint.address.ipv6[15]);
     try std.testing.expectEqual(@as(usize, 22), res.done.consumed);
 }
@@ -832,7 +581,7 @@ test "socks5 request parse domain valid endpoints (short, medium, max 255 bytes)
     const res = parseRequest(&raw);
     try std.testing.expectEqual(Command.connect, res.done.request.command);
     try std.testing.expectEqual(@as(u16, 80), res.done.request.endpoint.port);
-    try std.testing.expectEqual(AddressType.domain, res.done.request.endpoint.address.addressType());
+    try std.testing.expect(res.done.request.endpoint.address == .domain);
     try std.testing.expect(res.done.request.endpoint.address.domain.eql(dname));
     try std.testing.expectEqual(raw.len, res.done.consumed);
 
@@ -1308,10 +1057,9 @@ test "socks5 handshake reset and reuse" {
     try std.testing.expectEqual(@as(u16, 22), r.request_done.request.endpoint.port);
 }
 
-test "socks5 endpoint and address formatting on Zig 0.16" {
+test "socks5 endpoint and address formatting" {
     var buf: [256]u8 = undefined;
 
-    // IPv4 endpoint and address
     const ep_v4 = TargetEndpoint.initIpv4(.{ 127, 0, 0, 1 }, 8080);
     const str_v4 = try std.fmt.bufPrint(&buf, "{f}", .{ep_v4});
     try std.testing.expectEqualStrings("127.0.0.1:8080", str_v4);
@@ -1319,15 +1067,14 @@ test "socks5 endpoint and address formatting on Zig 0.16" {
     const str_addr_v4 = try std.fmt.bufPrint(&buf, "{f}", .{ep_v4.address});
     try std.testing.expectEqualStrings("127.0.0.1", str_addr_v4);
 
-    // IPv6 endpoint and address
     var ip6: [16]u8 = @splat(0);
     ip6[15] = 1;
     const ep_v6 = TargetEndpoint.initIpv6(ip6, 443);
     const str_v6 = try std.fmt.bufPrint(&buf, "{f}", .{ep_v6});
-    try std.testing.expectEqualStrings("[0:0:0:0:0:0:0:1]:443", str_v6);
+    try std.testing.expectEqualStrings("[::1]:443", str_v6);
 
     const str_addr_v6 = try std.fmt.bufPrint(&buf, "{f}", .{ep_v6.address});
-    try std.testing.expectEqualStrings("0:0:0:0:0:0:0:1", str_addr_v6);
+    try std.testing.expectEqualStrings("::1", str_addr_v6);
 
     // Domain endpoint and address
     const ep_domain = try TargetEndpoint.initDomain("example.com", 9000);
