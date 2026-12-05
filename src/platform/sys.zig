@@ -122,6 +122,10 @@ pub fn monotonicMs() i64 {
     return backend.getMonotonicMs();
 }
 
+pub fn realtimeSec() i64 {
+    return backend.getRealtimeSec();
+}
+
 pub fn sleepMs(ms: u32) void {
     backend.sleepMs(ms);
 }

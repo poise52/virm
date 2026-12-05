@@ -14,6 +14,8 @@ const worker_mod = @import("../runtime/worker.zig");
 const l4_tcp = @import("l4_tcp.zig");
 const security = @import("../security/layer.zig");
 const security_pool = @import("../security/pool.zig");
+const reality = @import("../security/reality.zig");
+const vision = @import("../protocol/vision.zig");
 const framing_mod = @import("../transport/framing.zig");
 const ws_mod = @import("../transport/ws.zig");
 
@@ -38,10 +40,22 @@ pub const VlessInboundTlsOptions = struct {
     alpn_protocols: []const [:0]const u8 = &.{},
 };
 
+pub const VlessInboundRealityOptions = struct {
+    enabled: bool = false,
+    private_key: [32]u8 = @splat(0),
+    short_ids: []const [reality.SHORT_ID_LEN]u8 = &.{},
+    server_names: []const []const u8 = &.{},
+    dest: ?address.Endpoint = null,
+    max_time_diff_sec: u64 = 60,
+    mldsa65_keypair: ?reality.MLDSA65.KeyPair = null,
+};
+
 pub const VlessInboundOptions = struct {
     users: []const [16]u8 = &.{},
     user_registry: ?*user_registry.UserRegistry = null,
     tls: VlessInboundTlsOptions = .{},
+    reality: VlessInboundRealityOptions = .{},
+    vision: bool = false,
     transport: framing_mod.TransportOptions = .{},
     dns_config: ?dns_resolver.Config = null,
     direct_opts: l4_tcp.DirectOptions = .{},
@@ -57,10 +71,22 @@ pub const VlessOutboundTlsOptions = struct {
     use_system_ca: bool = true,
 };
 
+pub const VlessOutboundRealityOptions = struct {
+    enabled: bool = false,
+    public_key: [32]u8 = @splat(0),
+    short_id: [reality.SHORT_ID_LEN]u8 = @splat(0),
+    server_name: []const u8 = "",
+    fingerprint: reality.BrowserFingerprint = .chrome,
+    cipher_suite: reality.CipherSuite = .tls_aes_128_gcm_sha256,
+    mldsa65_public_key: ?reality.MLDSA65.PublicKey = null,
+};
+
 pub const VlessOutboundOptions = struct {
     server_addr: address.Endpoint,
     uuid: [16]u8,
     tls: VlessOutboundTlsOptions = .{},
+    reality: VlessOutboundRealityOptions = .{},
+    vision: bool = false,
     transport: framing_mod.TransportOptions = .{},
     direct_opts: l4_tcp.DirectOptions = .{},
     prefer_ipv6: bool = false,
@@ -69,6 +95,7 @@ pub const VlessOutboundOptions = struct {
 const SessionState = enum(u4) {
     none,
     tls_handshake,
+    reality_fallback,
     transport_handshake,
     transport_101_flush,
     transport_reject,
@@ -112,6 +139,9 @@ pub const VlessServer = struct {
     // Indexed by Worker session slot; null/empty when plaintext so plain sessions stay compact.
     security_idx: []?u16,
     security_gen: []u16,
+    vision_active: []bool,
+    vision_bypass: []bool,
+    vision_detectors: []vision.InnerTlsDetector,
     states: []SessionState,
     session_gens: []u24,
     req_cmds: []vless_proto.Command,
@@ -153,11 +183,15 @@ pub const VlessServer = struct {
         opts: VlessInboundOptions,
     ) !VlessServer {
         if (opts.user_registry == null and opts.users.len == 0) return VlessAdapterError.InvalidUsers;
+        if (opts.tls.enabled and opts.reality.enabled) return VlessAdapterError.InvalidTlsConfig;
         if (opts.tls.enabled) {
             if (!security_pool.tls_enabled) return security.SecurityError.TlsDisabled;
             if (opts.tls.cert_pem == null or opts.tls.key_pem == null) {
                 return VlessAdapterError.InvalidTlsConfig;
             }
+        }
+        if (opts.reality.enabled) {
+            if (opts.reality.dest == null) return VlessAdapterError.InvalidTlsConfig;
         }
 
         const users = try allocator.dupe([16]u8, opts.users);
@@ -170,9 +204,12 @@ pub const VlessServer = struct {
         var sec_pool: ?SecurityPool = null;
         var security_idx: []?u16 = &.{};
         var security_gen: []u16 = &.{};
+        var vision_active: []bool = &.{};
+        var vision_bypass: []bool = &.{};
+        var vision_detectors: []vision.InnerTlsDetector = &.{};
         const cap: usize = cfg.budgets.tcp_sessions;
 
-        if (opts.tls.enabled) {
+        if (opts.tls.enabled or opts.reality.enabled) {
             sec_pool = try SecurityPool.initFromBudgets(allocator, cfg.budgets);
             errdefer if (sec_pool) |*p| p.deinit();
 
@@ -183,6 +220,18 @@ pub const VlessServer = struct {
             security_gen = try allocator.alloc(u16, cap);
             errdefer allocator.free(security_gen);
             @memset(security_gen, 0);
+
+            vision_active = try allocator.alloc(bool, cap);
+            errdefer allocator.free(vision_active);
+            @memset(vision_active, false);
+
+            vision_bypass = try allocator.alloc(bool, cap);
+            errdefer allocator.free(vision_bypass);
+            @memset(vision_bypass, false);
+
+            vision_detectors = try allocator.alloc(vision.InnerTlsDetector, cap);
+            errdefer allocator.free(vision_detectors);
+            @memset(vision_detectors, .{});
         }
 
         const states = try allocator.alloc(SessionState, cap);
@@ -278,6 +327,9 @@ pub const VlessServer = struct {
             .sec_pool = sec_pool,
             .security_idx = security_idx,
             .security_gen = security_gen,
+            .vision_active = vision_active,
+            .vision_bypass = vision_bypass,
+            .vision_detectors = vision_detectors,
             .states = states,
             .session_gens = session_gens,
             .req_cmds = req_cmds,
@@ -337,6 +389,9 @@ pub const VlessServer = struct {
         self.allocator.free(self.states);
         if (self.sec_pool) |*pool| {
             pool.deinit();
+            self.allocator.free(self.vision_detectors);
+            self.allocator.free(self.vision_bypass);
+            self.allocator.free(self.vision_active);
             self.allocator.free(self.security_gen);
             self.allocator.free(self.security_idx);
         }
@@ -429,9 +484,33 @@ pub const VlessServer = struct {
             self.ws_tx_hdr_off[slot] = 0;
             self.ws_tx_rem[slot] = 0;
         }
+        if (self.vision_active.len > 0) {
+            self.vision_active[slot] = false;
+            self.vision_bypass[slot] = false;
+            self.vision_detectors[slot] = .{};
+        }
         if (self.pending_dns.len > 0) self.pending_dns[slot] = null;
 
-        if (self.opts.tls.enabled) {
+        if (self.opts.reality.enabled) {
+            const pool = &self.sec_pool.?;
+            const layer = SecurityLayer.initRealityServer(pool, .{
+                .config = .{
+                    .private_key = self.opts.reality.private_key,
+                    .short_ids = self.opts.reality.short_ids,
+                    .server_names = self.opts.reality.server_names,
+                    .max_time_diff_sec = self.opts.reality.max_time_diff_sec,
+                    .mldsa65_keypair = self.opts.reality.mldsa65_keypair,
+                },
+                .bio = .{ .fd = client_fd },
+            }) catch {
+                self.abortSession(w, slot, handle.gen);
+                return;
+            };
+            self.security_idx[slot] = layer.reality.idx;
+            self.security_gen[slot] = layer.reality.gen;
+            self.states[slot] = .tls_handshake;
+            self.driveTlsHandshake(w, slot, handle.gen, now_ms);
+        } else if (self.opts.tls.enabled) {
             const pool = &self.sec_pool.?;
             const layer = SecurityLayer.initTlsServer(pool, .{
                 .cert_pem = self.opts.tls.cert_pem.?,
@@ -485,6 +564,14 @@ pub const VlessServer = struct {
         if (w.sessions.get(slot, gen) == null) return;
         if (!ok) {
             self.abortSession(w, slot, gen);
+            return;
+        }
+        if (self.states[slot] == .reality_fallback) {
+            self.states[slot] = .relay_plain_tcp;
+            const s = w.sessions.get(slot, gen) orelse return;
+            const pump_out = duplex_pump.pumpWrite(sys, s.target_fd, .client_to_target, &s.lifecycle, &w.pool);
+            w.enterRelay(slot, gen);
+            w.applyPumpOutcome(slot, gen, .client_to_target, pump_out);
             return;
         }
         w.setInterest(slot, gen, .target, .{ .read = false, .write = false });
@@ -582,9 +669,23 @@ pub const VlessServer = struct {
     }
 
     fn getSecurityLayer(self: *const VlessServer, slot: u32) SecurityLayer {
+        if (self.vision_bypass.len > 0 and self.vision_bypass[slot]) return .bypass_direct;
         if (self.security_idx.len == 0) return .plain;
         const idx = self.security_idx[slot] orelse return .plain;
-        return .{ .tls = .{ .idx = idx, .gen = self.security_gen[slot] } };
+        const handle: TlsSlotHandle = .{ .idx = idx, .gen = self.security_gen[slot] };
+        return if (self.opts.reality.enabled) .{ .reality = handle } else .{ .tls = handle };
+    }
+
+    fn releaseSecuritySlot(self: *VlessServer, slot: u32) void {
+        if (self.security_idx.len > 0) {
+            if (self.security_idx[slot]) |idx| {
+                const handle: TlsSlotHandle = .{ .idx = idx, .gen = self.security_gen[slot] };
+                const layer: SecurityLayer = if (self.opts.reality.enabled) .{ .reality = handle } else .{ .tls = handle };
+                layer.deinit(&self.sec_pool.?);
+                self.security_idx[slot] = null;
+                self.security_gen[slot] = 0;
+            }
+        }
     }
 
     fn cleanupAuxForSlot(self: *VlessServer, slot: u32) void {
@@ -603,13 +704,10 @@ pub const VlessServer = struct {
             self.udp_table.release(self.udp_slot[slot], self.udp_gen[slot]) catch {};
             self.udp_gen[slot] = 0;
         }
-        if (self.security_idx.len > 0) {
-            if (self.security_idx[slot]) |idx| {
-                const layer: SecurityLayer = .{ .tls = .{ .idx = idx, .gen = self.security_gen[slot] } };
-                layer.deinit(&self.sec_pool.?);
-                self.security_idx[slot] = null;
-                self.security_gen[slot] = 0;
-            }
+        self.releaseSecuritySlot(slot);
+        if (self.vision_active.len > 0) {
+            self.vision_active[slot] = false;
+            self.vision_bypass[slot] = false;
         }
         if (self.pending_dns.len > 0) {
             self.pending_dns[slot] = null;
@@ -687,6 +785,80 @@ pub const VlessServer = struct {
             .want_read => w.setInterest(slot, gen, .client, .{ .read = true, .write = false }),
             .want_write => w.setInterest(slot, gen, .client, .{ .read = false, .write = true }),
             .complete => self.beginTransportOrVless(w, slot, gen, now_ms),
+            .fallback_to_dest => |initial_bytes| self.startRealityFallback(w, slot, gen, initial_bytes, now_ms),
+        }
+    }
+
+    fn startRealityFallback(
+        self: *VlessServer,
+        w: *Worker,
+        slot: u32,
+        gen: u24,
+        initial_bytes: []const u8,
+        now_ms: i64,
+    ) void {
+        const dest_ep = self.opts.reality.dest orelse {
+            self.abortSession(w, slot, gen);
+            return;
+        };
+        const dest_info = l4_tcp.endpointToSockAddr(dest_ep) orelse {
+            self.abortSession(w, slot, gen);
+            return;
+        };
+        const s = w.sessions.get(slot, gen) orelse return;
+
+        var offset: usize = 0;
+        while (offset < initial_bytes.len) {
+            const h = w.pool.acquire() orelse {
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            const dst = w.pool.slice(h);
+            const chunk = @min(dst.len, initial_bytes.len - offset);
+            @memcpy(dst[0..chunk], initial_bytes[offset .. offset + chunk]);
+            _ = s.lifecycle.onDataRead(.client_to_target, h, chunk) catch {
+                w.pool.release(h) catch {};
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            offset += chunk;
+        }
+
+        self.releaseSecuritySlot(slot);
+
+        const target_fd = sys.createNonBlockingTcpSocket(dest_info.family) catch {
+            self.abortSession(w, slot, gen);
+            return;
+        };
+        l4_tcp.applyDirectOptions(target_fd, self.opts.direct_opts) catch {
+            sys.closeSocket(target_fd);
+            self.abortSession(w, slot, gen);
+            return;
+        };
+        const conn_res = sys.connectNonBlocking(target_fd, dest_info.sa.asSockAddr(), dest_info.sa.len) catch {
+            sys.closeSocket(target_fd);
+            self.abortSession(w, slot, gen);
+            return;
+        };
+
+        const connected = (conn_res == .Connected);
+        const interest: poller_mod.Interest = if (connected) .{ .read = true } else .{ .write = true };
+        w.attachTarget(slot, gen, target_fd, interest) catch {
+            sys.closeSocket(target_fd);
+            self.abortSession(w, slot, gen);
+            return;
+        };
+        w.setInterest(slot, gen, .client, .{ .read = false, .write = false });
+
+        if (connected) {
+            self.states[slot] = .relay_plain_tcp;
+            const pump_out = duplex_pump.pumpWrite(sys, target_fd, .client_to_target, &s.lifecycle, &w.pool);
+            w.enterRelay(slot, gen);
+            w.applyPumpOutcome(slot, gen, .client_to_target, pump_out);
+        } else {
+            self.states[slot] = .reality_fallback;
+            s.phase = .connecting;
+            w.armDeadline(slot, 0, now_ms + w.cfg.connect_timeout_ms);
         }
     }
 
@@ -701,12 +873,12 @@ pub const VlessServer = struct {
 
         if (self.opts.transport.type == .raw) {
             self.states[slot] = .vless_request;
-            if (self.getSecurityLayer(slot) == .tls) {
+            if (self.getSecurityLayer(slot) != .plain) {
                 self.readVlessRequest(w, slot, gen, false, now_ms);
             }
         } else {
             self.states[slot] = .transport_handshake;
-            if (self.getSecurityLayer(slot) == .tls) {
+            if (self.getSecurityLayer(slot) != .plain) {
                 self.driveTransportHandshake(w, slot, gen, false, now_ms);
             }
         }
@@ -905,6 +1077,17 @@ pub const VlessServer = struct {
                 } else if (!isAuthorizedUuid(self.users, rd.request.uuid)) {
                     self.abortSession(w, slot, gen);
                     return null;
+                }
+                if (self.opts.vision or rd.request.addons.isVision()) {
+                    vision.validateCommand(@backingInt(rd.request.command)) catch {
+                        self.abortSession(w, slot, gen);
+                        return null;
+                    };
+                    if (self.vision_active.len > 0) {
+                        self.vision_active[slot] = true;
+                        self.vision_bypass[slot] = false;
+                        self.vision_detectors[slot] = .{};
+                    }
                 }
                 self.hs_parsers.release(self.hs_parser_slot[slot], self.hs_parser_gen[slot]) catch {};
                 self.hs_parser_gen[slot] = 0;
@@ -1314,6 +1497,10 @@ pub const VlessServer = struct {
                 };
                 switch (r) {
                     .data => |n| {
+                        const switch_vision = if (self.vision_active.len > 0 and self.vision_active[slot] and !self.vision_bypass[slot])
+                            self.vision_detectors[slot].feed(w.pool.slice(handle)[0..n]) == .switch_to_bypass_direct
+                        else
+                            false;
                         if (framing.* != .ws) {
                             const act = s.lifecycle.onDataRead(.client_to_target, handle, n) catch {
                                 w.pool.release(handle) catch {};
@@ -1330,6 +1517,11 @@ pub const VlessServer = struct {
                                 }
                             }
                             self.applyTlsTargetWriteOutcome(w, slot, gen, out, now_ms);
+                            if (switch_vision and w.sessions.get(slot, gen) != null) {
+                                self.vision_bypass[slot] = true;
+                                self.releaseSecuritySlot(slot);
+                                break;
+                            }
                         } else {
                             var pong_buf: [ws_mod.MAX_HEADER_LEN + ws_mod.MAX_CONTROL_PAYLOAD]u8 = undefined;
                             const raw_slice = w.pool.slice(handle)[0..n];
@@ -1560,6 +1752,10 @@ pub const VlessServer = struct {
             }
 
             const to_write = if (is_ws) slice[0..@min(slice.len, self.ws_tx_rem[slot])] else slice;
+            const switch_vision = if (self.vision_active.len > 0 and self.vision_active[slot] and !self.vision_bypass[slot])
+                self.vision_detectors[slot].feed(to_write) == .switch_to_bypass_direct
+            else
+                false;
             const wr = layer.write(pool, s.client_fd, to_write) catch {
                 self.abortSession(w, slot, gen);
                 return;
@@ -1588,6 +1784,11 @@ pub const VlessServer = struct {
                     }
                     if (res.action.shutdown_dest_write) {
                         self.beginTlsClose(w, slot, gen, now_ms);
+                        return;
+                    }
+                    if (switch_vision and n == to_write.len) {
+                        self.vision_bypass[slot] = true;
+                        self.releaseSecuritySlot(slot);
                         return;
                     }
                 },
@@ -1660,7 +1861,7 @@ pub const VlessServer = struct {
         if (ev.readable or ev.eof) {
             var buf: [4096]u8 = undefined;
             while (true) {
-                if (layer == .tls) {
+                if (layer == .tls or layer == .reality) {
                     const r = layer.read(&self.sec_pool.?, s.client_fd, &buf) catch {
                         self.abortSession(w, slot, gen);
                         return;
@@ -1781,7 +1982,7 @@ pub const VlessServer = struct {
         const d_idx = @backingInt(tcp_lifecycle.Direction.target_to_client);
 
         while (s.lifecycle.queues[d_idx].peek(&w.pool)) |slice| {
-            if (layer == .tls) {
+            if (layer == .tls or layer == .reality) {
                 const wr = layer.write(&self.sec_pool.?, s.client_fd, slice) catch {
                     self.abortSession(w, slot, gen);
                     return;
@@ -1928,6 +2129,8 @@ pub const VlessOutboundConn = struct {
     fd: sys.Fd = sys.invalid_fd,
     interest: poller_mod.Interest = .{},
     sec: SecurityLayer = .plain,
+    vision_active: bool = false,
+    vision_detector: vision.InnerTlsDetector = .{},
     framing: framing_mod.TransportFraming = .raw,
     transport_opts: framing_mod.TransportOptions = .{},
     state: OutboundState = .idle,
@@ -1968,12 +2171,24 @@ pub const VlessOutboundConn = struct {
         self.ws_tx_hdr_len = 0;
         self.ws_tx_hdr_off = 0;
         self.ws_tx_rem = 0;
+        self.vision_active = opts.vision;
+        self.vision_detector = .{};
 
-        var raw_req: [vless_proto.MAX_REQUEST_LEN]u8 = undefined;
+        if (opts.vision) {
+            try vision.validateCommand(@backingInt(cmd));
+        }
+
+        const addons = if (opts.vision)
+            try vision.Addons.fromFlow(vision.FLOW_XTLS_RPRX_VISION)
+        else
+            vision.Addons{};
+
+        var raw_req: [vless_proto.MAX_REQUEST_LEN + 255]u8 = undefined;
         const req_slice = try vless_proto.encodeRequest(&raw_req, .{
             .uuid = opts.uuid,
             .command = cmd,
             .endpoint = target_ep,
+            .addons = addons,
         });
 
         var early_data: []const u8 = &.{};
@@ -2022,7 +2237,7 @@ pub const VlessOutboundConn = struct {
     }
 
     pub fn deinit(self: *VlessOutboundConn, pool: ?*SecurityPool, poller: *poller_mod.Poller) void {
-        if (self.sec == .tls) {
+        if (self.sec == .tls or self.sec == .reality) {
             if (pool) |p| self.sec.deinit(p);
             self.sec = .plain;
         }
@@ -2079,7 +2294,7 @@ pub const VlessOutboundConn = struct {
     }
 
     pub fn read(self: *VlessOutboundConn, pool: ?*SecurityPool, out: []u8) !security.ReadStep {
-        const p: *SecurityPool = if (self.sec == .tls) pool.? else undefined;
+        const p: *SecurityPool = if (self.sec == .tls or self.sec == .reality) pool.? else undefined;
         if (self.framing != .ws) {
             if (self.pending_off < self.pending_len) {
                 const avail = self.pending_len - self.pending_off;
@@ -2092,7 +2307,14 @@ pub const VlessOutboundConn = struct {
                 }
                 return .{ .data = take };
             }
-            return self.sec.read(p, self.fd, out);
+            const res = try self.sec.read(p, self.fd, out);
+            if (res == .data and self.state == .ready and self.vision_active and self.sec != .bypass_direct) {
+                if (self.vision_detector.feed(out[0..res.data]) == .switch_to_bypass_direct) {
+                    self.sec.deinit(p);
+                    self.sec = .bypass_direct;
+                }
+            }
+            return res;
         }
 
         while (true) {
@@ -2152,9 +2374,18 @@ pub const VlessOutboundConn = struct {
     }
 
     pub fn write(self: *VlessOutboundConn, pool: ?*SecurityPool, data: []const u8) !security.WriteStep {
-        const p: *SecurityPool = if (self.sec == .tls) pool.? else undefined;
+        const p: *SecurityPool = if (self.sec == .tls or self.sec == .reality) pool.? else undefined;
         if (self.framing != .ws) {
-            return self.sec.write(p, self.fd, data);
+            const switch_vision = if (self.vision_active and self.sec != .bypass_direct)
+                self.vision_detector.feed(data) == .switch_to_bypass_direct
+            else
+                false;
+            const wr = try self.sec.write(p, self.fd, data);
+            if (switch_vision and wr == .written and wr.written == data.len) {
+                self.sec.deinit(p);
+                self.sec = .bypass_direct;
+            }
+            return wr;
         }
         if (data.len == 0) return .{ .written = 0 };
 
@@ -2202,7 +2433,7 @@ pub const VlessOutboundConn = struct {
         token: poller_mod.EventToken,
         now_ms: i64,
     ) !bool {
-        if (self.sec != .tls) {
+        if (self.sec != .tls and self.sec != .reality) {
             self.deinit(pool, poller);
             return true;
         }
@@ -2238,7 +2469,26 @@ pub const VlessOutboundConn = struct {
         token: poller_mod.EventToken,
         opts: VlessOutboundOptions,
     ) !void {
-        if (opts.tls.enabled) {
+        if (opts.reality.enabled) {
+            const p = pool orelse return VlessAdapterError.TlsDisabled;
+            const sni = if (opts.reality.server_name.len > 0) opts.reality.server_name else switch (opts.server_addr.addr) {
+                .domain => |d| d.slice(),
+                else => "",
+            };
+            self.sec = try SecurityLayer.initRealityClient(p, .{
+                .config = .{
+                    .server_public_key = opts.reality.public_key,
+                    .short_id = opts.reality.short_id,
+                    .server_name = sni,
+                    .fingerprint = opts.reality.fingerprint,
+                    .cipher_suite = opts.reality.cipher_suite,
+                    .mldsa65_public_key = opts.reality.mldsa65_public_key,
+                },
+                .bio = .{ .fd = self.fd },
+            });
+            self.state = .tls_handshake;
+            try self.driveTlsHandshake(pool, poller, token);
+        } else if (opts.tls.enabled) {
             const p = pool orelse return VlessAdapterError.TlsDisabled;
             const sni = opts.tls.sni orelse switch (opts.server_addr.addr) {
                 .domain => |d| d.slice(),
@@ -2276,6 +2526,7 @@ pub const VlessOutboundConn = struct {
         switch (hs) {
             .want_read => try self.setInterest(poller, token, .{ .read = true, .write = false }),
             .want_write => try self.setInterest(poller, token, .{ .read = false, .write = true }),
+            .fallback_to_dest => return error.HandshakeFailed,
             .complete => {
                 if (self.framing != .raw) {
                     self.state = .transport_handshake_send;
@@ -2294,7 +2545,7 @@ pub const VlessOutboundConn = struct {
         poller: *poller_mod.Poller,
         token: poller_mod.EventToken,
     ) !void {
-        const p: *SecurityPool = if (self.sec == .tls) pool.? else undefined;
+        const p: *SecurityPool = if (self.sec == .tls or self.sec == .reality) pool.? else undefined;
         while (self.hs_off < self.hs_len) {
             const wr = try self.sec.write(p, self.fd, self.hs_buf[self.hs_off..self.hs_len]);
             switch (wr) {
@@ -2322,7 +2573,7 @@ pub const VlessOutboundConn = struct {
         poller: *poller_mod.Poller,
         token: poller_mod.EventToken,
     ) !void {
-        const p: *SecurityPool = if (self.sec == .tls) pool.? else undefined;
+        const p: *SecurityPool = if (self.sec == .tls or self.sec == .reality) pool.? else undefined;
         var buf: [2048]u8 = undefined;
         while (true) {
             const rr = try self.sec.read(p, self.fd, &buf);
@@ -2364,7 +2615,7 @@ pub const VlessOutboundConn = struct {
         poller: *poller_mod.Poller,
         token: poller_mod.EventToken,
     ) !void {
-        const p: *SecurityPool = if (self.sec == .tls) pool.? else undefined;
+        const p: *SecurityPool = if (self.sec == .tls or self.sec == .reality) pool.? else undefined;
         while (self.req_off < self.req_len) {
             const wr = try self.sec.write(p, self.fd, self.req_buf[self.req_off..self.req_len]);
             switch (wr) {
@@ -2458,13 +2709,13 @@ pub const VlessForwardServer = struct {
             .ipv4, .ipv6 => {},
             .domain => return VlessAdapterError.InvalidServerAddress,
         }
-        if (opts.tls.enabled and !security_pool.tls_enabled) return security.SecurityError.TlsDisabled;
+        if (opts.tls.enabled and !opts.reality.enabled and !security_pool.tls_enabled) return security.SecurityError.TlsDisabled;
 
         var worker = try Worker.init(allocator, listener_fd, cfg);
         errdefer worker.deinit(allocator);
 
         var sec_pool: ?SecurityPool = null;
-        if (opts.tls.enabled) {
+        if (opts.tls.enabled or opts.reality.enabled) {
             sec_pool = try SecurityPool.initFromBudgets(allocator, cfg.budgets);
         }
         errdefer if (sec_pool) |*p| p.deinit();

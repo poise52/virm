@@ -270,6 +270,13 @@ pub const RealityServerSession = struct {
     server_hs_keys: TrafficKeys = undefined,
     client_app_keys: TrafficKeys = undefined,
     server_app_keys: TrafficKeys = undefined,
+    hs_secret: [32]u8 = undefined,
+    client_hs_secret: [32]u8 = undefined,
+    server_hs_secret: [32]u8 = undefined,
+    got_ee: bool = false,
+    got_cert: bool = false,
+    got_cv: bool = false,
+    server_ed_pub: [32]u8 = undefined,
     client_finished_key: [32]u8 = undefined,
     server_finished_digest: [32]u8 = undefined,
 
@@ -585,6 +592,13 @@ pub const RealityClientSession = struct {
     server_hs_keys: TrafficKeys = undefined,
     client_app_keys: TrafficKeys = undefined,
     server_app_keys: TrafficKeys = undefined,
+    hs_secret: [32]u8 = undefined,
+    client_hs_secret: [32]u8 = undefined,
+    server_hs_secret: [32]u8 = undefined,
+    got_ee: bool = false,
+    got_cert: bool = false,
+    got_cv: bool = false,
+    server_ed_pub: [32]u8 = undefined,
 
     const State = enum {
         sending_client_hello,
@@ -669,11 +683,17 @@ pub const RealityClientSession = struct {
                 self.client_hs_keys = TrafficKeys.fromSecret(self.cipher, hs_secrets.client_hs);
                 self.server_hs_keys = TrafficKeys.fromSecret(self.cipher, hs_secrets.server_hs);
 
+                self.hs_secret = hs_secrets.handshake_secret;
+                self.client_hs_secret = hs_secrets.client_hs;
+                self.server_hs_secret = hs_secrets.server_hs;
+                self.got_ee = false;
+                self.got_cert = false;
+                self.got_cv = false;
                 self.state = .reading_server_flight;
-                return self.processServerFlight(hs_secrets.handshake_secret, hs_secrets.client_hs, hs_secrets.server_hs, out);
+                return self.processServerFlight(out);
             },
             .reading_server_flight => {
-                return error.InvalidState;
+                return self.processServerFlight(out);
             },
             .established => return .complete,
         }
@@ -831,16 +851,9 @@ pub const RealityClientSession = struct {
 
     fn processServerFlight(
         self: *RealityClientSession,
-        handshake_secret: [32]u8,
-        client_hs_secret: [32]u8,
-        server_hs_secret: [32]u8,
         out: []u8,
     ) RealityError!ClientHandshakeStep {
-        var got_ee = false;
-        var got_cert = false;
-        var got_cv = false;
         var got_fin = false;
-        var server_ed_pub: [32]u8 = undefined;
 
         while (!got_fin) {
             if (self.recv_len < TLS_RECORD_HEADER_LEN) return .need_more;
@@ -868,30 +881,30 @@ pub const RealityClientSession = struct {
             switch (hs_type) {
                 .encrypted_extensions => {
                     self.transcript.update(hs);
-                    got_ee = true;
+                    self.got_ee = true;
                 },
                 .certificate => {
-                    if (!got_ee) return error.UnexpectedMessage;
-                    server_ed_pub = try verifyRealityCertificateMsg(
+                    if (!self.got_ee) return error.UnexpectedMessage;
+                    self.server_ed_pub = try verifyRealityCertificateMsg(
                         hs,
                         self.auth_key,
                         self.config.mldsa65_public_key,
                     );
                     self.transcript.update(hs);
-                    got_cert = true;
+                    self.got_cert = true;
                 },
                 .certificate_verify => {
-                    if (!got_cert) return error.UnexpectedMessage;
+                    if (!self.got_cert) return error.UnexpectedMessage;
                     const cert_hash = digestCopy(&self.transcript);
-                    try verifyCertificateVerify(hs, server_ed_pub, cert_hash);
+                    try verifyCertificateVerify(hs, self.server_ed_pub, cert_hash);
                     self.transcript.update(hs);
-                    got_cv = true;
+                    self.got_cv = true;
                 },
                 .finished => {
-                    if (!got_cv) return error.UnexpectedMessage;
+                    if (!self.got_cv) return error.UnexpectedMessage;
                     if (hs.len != TLS_HANDSHAKE_HEADER_LEN + 32) return error.HandshakeFailed;
                     var s_fin_key: [32]u8 = undefined;
-                    hkdfExpandLabel(&s_fin_key, server_hs_secret, "finished", "");
+                    hkdfExpandLabel(&s_fin_key, self.server_hs_secret, "finished", "");
                     const cv_hash = digestCopy(&self.transcript);
                     var expected: [32]u8 = undefined;
                     HmacSha256.create(&expected, &cv_hash, &s_fin_key);
@@ -906,12 +919,12 @@ pub const RealityClientSession = struct {
         }
 
         const srv_fin_hash = digestCopy(&self.transcript);
-        const app_secrets = deriveApplicationSecrets(handshake_secret, srv_fin_hash);
+        const app_secrets = deriveApplicationSecrets(self.hs_secret, srv_fin_hash);
         self.client_app_keys = TrafficKeys.fromSecret(self.cipher, app_secrets.client_app);
         self.server_app_keys = TrafficKeys.fromSecret(self.cipher, app_secrets.server_app);
 
         var c_fin_key: [32]u8 = undefined;
-        hkdfExpandLabel(&c_fin_key, client_hs_secret, "finished", "");
+        hkdfExpandLabel(&c_fin_key, self.client_hs_secret, "finished", "");
         var verify_data: [32]u8 = undefined;
         HmacSha256.create(&verify_data, &srv_fin_hash, &c_fin_key);
 

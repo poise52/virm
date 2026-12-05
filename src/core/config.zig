@@ -64,6 +64,21 @@ pub const TlsConfig = struct {
     key_path: ?[]const u8 = null,
 };
 
+pub const RealityConfig = struct {
+    enabled: bool = false,
+    private_key: ?[]const u8 = null,
+    public_key: ?[]const u8 = null,
+    short_id: ?[]const u8 = null,
+    short_ids: []const []const u8 = &.{},
+    dest: ?[]const u8 = null,
+    server_names: []const []const u8 = &.{},
+    server_name: ?[]const u8 = null,
+    max_time_diff_sec: u64 = 60,
+    fingerprint: []const u8 = "chrome",
+    mldsa65_seed: ?[]const u8 = null,
+    mldsa65_public_key: ?[]const u8 = null,
+};
+
 /// Declarative inbound listener configuration.
 pub const InboundConfig = struct {
     tag: []const u8,
@@ -78,7 +93,10 @@ pub const InboundConfig = struct {
     udp_enabled: bool = false,
     uuid: ?[]const u8 = null,
     users: []const []const u8 = &.{},
+    method: ?[]const u8 = null,
+    password: ?[]const u8 = null,
     tls: TlsConfig = .{},
+    reality: RealityConfig = .{},
 
     pub fn effectiveNetwork(self: InboundConfig) capability.Network {
         if (self.network) |net| return net;
@@ -86,13 +104,17 @@ pub const InboundConfig = struct {
             .l4_tcp => .tcp,
             .l4_udp => .udp,
             .socks5 => if (self.udp_enabled) .tcp_udp else .tcp,
-            .vless => .tcp_udp,
+            .vless => if (self.flow == .vision) .tcp else .tcp_udp,
+            .ss2022 => .tcp_udp,
             else => .tcp,
         };
     }
 
     pub fn effectiveSecurity(self: InboundConfig) capability.Security {
-        if (self.security == .plain and self.tls.enabled) return .tls;
+        if (self.security == .plain) {
+            if (self.reality.enabled) return .reality;
+            if (self.tls.enabled) return .tls;
+        }
         return self.security;
     }
 
@@ -110,16 +132,30 @@ pub const OutboundConfig = struct {
     transport_config: ?TransportConfig = null,
     security: capability.Security = .plain,
     flow: capability.Flow = .none,
-    network: capability.Network = .tcp_udp,
+    network: ?capability.Network = null,
     bind_interface: ?[]const u8 = null,
     routing_mark: ?u32 = null,
     prefer_ipv6: bool = false,
     server_addr: ?[]const u8 = null,
     uuid: ?[]const u8 = null,
+    method: ?[]const u8 = null,
+    password: ?[]const u8 = null,
     tls: TlsConfig = .{},
+    reality: RealityConfig = .{},
+
+    pub fn effectiveNetwork(self: OutboundConfig) capability.Network {
+        if (self.network) |net| return net;
+        return switch (self.protocol) {
+            .vless => if (self.flow == .vision) .tcp else .tcp_udp,
+            else => .tcp_udp,
+        };
+    }
 
     pub fn effectiveSecurity(self: OutboundConfig) capability.Security {
-        if (self.security == .plain and self.tls.enabled) return .tls;
+        if (self.security == .plain) {
+            if (self.reality.enabled) return .reality;
+            if (self.tls.enabled) return .tls;
+        }
         return self.security;
     }
 
@@ -336,6 +372,11 @@ fn validateEngineConfig(
                     if (!isValidUuidOrString(u)) return ConfigError.InvalidConfig;
                 }
                 try validateTlsConfig(inb.tls, inb_sec, true);
+                try validateRealityConfig(inb.reality, inb_sec, true);
+            },
+            .ss2022 => {
+                if (inb.target != null) return ConfigError.UnexpectedTarget;
+                try validateSs2022Fields(inb.method, inb.password);
             },
             else => {},
         }
@@ -365,7 +406,7 @@ fn validateEngineConfig(
             .transport = out_transport,
             .security = out_sec,
             .flow = out.flow,
-            .network = out.network,
+            .network = out.effectiveNetwork(),
         }, compiled_caps);
 
         if (out.protocol == .vless) {
@@ -374,6 +415,11 @@ fn validateEngineConfig(
             const u = out.uuid orelse return ConfigError.InvalidConfig;
             if (!isValidUuidOrString(u)) return ConfigError.InvalidConfig;
             try validateTlsConfig(out.tls, out_sec, false);
+            try validateRealityConfig(out.reality, out_sec, false);
+        } else if (out.protocol == .ss2022) {
+            const saddr = out.server_addr orelse return ConfigError.MissingTarget;
+            _ = address.Endpoint.parse(saddr) catch return ConfigError.InvalidAddress;
+            try validateSs2022Fields(out.method, out.password);
         }
     }
 
@@ -455,6 +501,41 @@ fn validateTlsConfig(tls: TlsConfig, sec: capability.Security, is_inbound: bool)
     } else if (tls.enabled) {
         return ConfigError.InvalidConfig;
     }
+}
+
+fn validateRealityConfig(rc: RealityConfig, sec: capability.Security, is_inbound: bool) ConfigError!void {
+    if (sec == .reality) {
+        if (is_inbound) {
+            const pk = rc.private_key orelse return ConfigError.InvalidConfig;
+            if (pk.len == 0) return ConfigError.InvalidConfig;
+            const dest = rc.dest orelse return ConfigError.InvalidConfig;
+            if (dest.len == 0) return ConfigError.InvalidConfig;
+            _ = address.Endpoint.parse(dest) catch return ConfigError.InvalidAddress;
+            if (rc.server_names.len == 0 and rc.server_name == null) return ConfigError.InvalidConfig;
+        } else {
+            const pub_k = rc.public_key orelse return ConfigError.InvalidConfig;
+            if (pub_k.len == 0) return ConfigError.InvalidConfig;
+            const sid = rc.short_id orelse return ConfigError.InvalidConfig;
+            if (sid.len == 0) return ConfigError.InvalidConfig;
+        }
+        if (!std.mem.eql(u8, rc.fingerprint, "chrome") and !std.mem.eql(u8, rc.fingerprint, "firefox")) {
+            return ConfigError.InvalidConfig;
+        }
+    } else if (rc.enabled) {
+        return ConfigError.InvalidConfig;
+    }
+}
+
+fn validateSs2022Fields(method_opt: ?[]const u8, password_opt: ?[]const u8) ConfigError!void {
+    const method = method_opt orelse return ConfigError.InvalidConfig;
+    if (!std.mem.eql(u8, method, "2022-blake3-aes-128-gcm") and
+        !std.mem.eql(u8, method, "2022-blake3-aes-256-gcm") and
+        !std.mem.eql(u8, method, "2022-blake3-chacha20-poly1305"))
+    {
+        return ConfigError.InvalidConfig;
+    }
+    const pw = password_opt orelse return ConfigError.InvalidConfig;
+    if (pw.len == 0) return ConfigError.InvalidConfig;
 }
 
 fn isKnownOutbound(outbounds: []const OutboundConfig, tag: []const u8) bool {

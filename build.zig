@@ -122,6 +122,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Strip debug symbols");
     const tls_mode = b.option(TlsMode, "tls", "TLS backend (mbedtls-static, mbedtls-system, none)") orelse .@"mbedtls-static";
+    const with_ss2022 = b.option(bool, "with-ss2022", "Enable Shadowsocks-2022 protocol and adapter (default: true)") orelse true;
 
     const os_tag = target.result.os.tag;
     if (os_tag != .macos and os_tag != .linux) {
@@ -133,6 +134,7 @@ pub fn build(b: *std.Build) void {
 
     const build_options = b.addOptions();
     build_options.addOption(TlsMode, "tls", tls_mode);
+    build_options.addOption(bool, "with_ss2022", with_ss2022);
 
     const sys_module = b.createModule(.{
         .root_source_file = b.path("src/platform/sys.zig"),
@@ -155,6 +157,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .link_libc = link_libc,
     });
+    config_module.addOptions("build_options", build_options);
 
     const core_module = b.addModule("virm", .{
         .root_source_file = b.path("src/root.zig"),

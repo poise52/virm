@@ -1,6 +1,7 @@
 const std = @import("std");
 const sys = @import("../platform/sys.zig");
 const pool_mod = @import("pool.zig");
+const reality = @import("reality.zig");
 
 pub const SecurityPool = pool_mod.SecurityPool;
 pub const TlsSlotHandle = pool_mod.TlsSlotHandle;
@@ -45,10 +46,21 @@ pub const TlsServerOptions = struct {
     bio: BioBackend = .none,
 };
 
-pub const HandshakeStep = enum {
+pub const RealityServerOptions = struct {
+    config: reality.RealityServerConfig,
+    bio: BioBackend = .none,
+};
+
+pub const RealityClientOptions = struct {
+    config: reality.RealityClientConfig,
+    bio: BioBackend = .none,
+};
+
+pub const HandshakeStep = union(enum) {
     complete,
     want_read,
     want_write,
+    fallback_to_dest: []const u8,
 };
 
 pub const ReadStep = union(enum) {
@@ -72,10 +84,11 @@ pub const CloseStep = enum {
 };
 
 /// Per-session security wrapper: plaintext, TLS (backed by a `SecurityPool` slot),
-/// or direct bypass. Compiles cleanly under `-Dtls=none`.
+/// REALITY (backed by a `SecurityPool` slot), or direct bypass. Compiles cleanly under `-Dtls=none`.
 pub const SecurityLayer = union(enum) {
     plain,
     tls: TlsSlotHandle,
+    reality: TlsSlotHandle,
     bypass_direct,
 
     pub fn initTlsClient(pool: *SecurityPool, opts: TlsClientOptions) SecurityError!SecurityLayer {
@@ -253,10 +266,34 @@ pub const SecurityLayer = union(enum) {
         return .{ .tls = handle };
     }
 
+    pub fn initRealityServer(pool: *SecurityPool, opts: RealityServerOptions) SecurityError!SecurityLayer {
+        const handle = try pool.acquire();
+        errdefer pool.release(handle) catch {};
+
+        const slot = try pool.getSlot(handle);
+        slot.bio = .{ .backend = opts.bio };
+        slot.reality = .{
+            .session = .{ .server = reality.RealityServerSession.init(opts.config) },
+        };
+        return .{ .reality = handle };
+    }
+
+    pub fn initRealityClient(pool: *SecurityPool, opts: RealityClientOptions) SecurityError!SecurityLayer {
+        const handle = try pool.acquire();
+        errdefer pool.release(handle) catch {};
+
+        const slot = try pool.getSlot(handle);
+        slot.bio = .{ .backend = opts.bio };
+        slot.reality = .{
+            .session = .{ .client = reality.RealityClientSession.init(opts.config) },
+        };
+        return .{ .reality = handle };
+    }
+
     pub fn deinit(self: SecurityLayer, pool: *SecurityPool) void {
         switch (self) {
             .plain, .bypass_direct => {},
-            .tls => |handle| pool.release(handle) catch {},
+            .tls, .reality => |handle| pool.release(handle) catch {},
         }
     }
 
@@ -280,6 +317,101 @@ pub const SecurityLayer = union(enum) {
                 slot.last_verify_flags = c.mbedtls_ssl_get_verify_result(&slot.ssl);
                 if (slot.last_verify_flags != 0 or rc == c.MBEDTLS_ERR_X509_CERT_VERIFY_FAILED) {
                     return SecurityError.CertificateVerifyFailed;
+                }
+                return SecurityError.HandshakeFailed;
+            },
+            .reality => |handle| {
+                const slot = try pool.getSlot(handle);
+                if (slot.handshake_done) return .complete;
+                const rs = &(slot.reality orelse return SecurityError.InvalidSlot);
+
+                if (rs.tx_off < rs.tx_len) {
+                    if (!try bioWriteAll(&slot.bio, rs.tx_buf[0..rs.tx_len], &rs.tx_off)) {
+                        return .want_write;
+                    }
+                    rs.tx_len = 0;
+                    rs.tx_off = 0;
+                    if (rs.handshake_complete) {
+                        slot.handshake_done = true;
+                        return .complete;
+                    }
+                }
+
+                const now_sec: u64 = @intCast(@max(0, sys.realtimeSec()));
+                var iters: usize = 0;
+                while (iters < 32) : (iters += 1) {
+                    switch (rs.session) {
+                        .server => |*srv| {
+                            const step = srv.stepHandshake(now_sec, &rs.tx_buf) catch |err| {
+                                return switch (err) {
+                                    error.AuthenticationFailed, error.CertificateVerifyFailed => SecurityError.CertificateVerifyFailed,
+                                    else => SecurityError.HandshakeFailed,
+                                };
+                            };
+                            switch (step) {
+                                .complete => {
+                                    rs.handshake_complete = true;
+                                    slot.handshake_done = true;
+                                    return .complete;
+                                },
+                                .fallback_to_dest => |initial| return .{ .fallback_to_dest = initial },
+                                .write_data => |n| {
+                                    rs.tx_len = n;
+                                    rs.tx_off = 0;
+                                    if (!try bioWriteAll(&slot.bio, rs.tx_buf[0..rs.tx_len], &rs.tx_off)) {
+                                        return .want_write;
+                                    }
+                                    rs.tx_len = 0;
+                                    rs.tx_off = 0;
+                                },
+                                .need_more => {
+                                    var tmp: [4096]u8 = undefined;
+                                    switch (try bioReadSome(&slot.bio, &tmp)) {
+                                        .want_read => return .want_read,
+                                        .eof => return SecurityError.HandshakeFailed,
+                                        .data => |n| _ = srv.feed(tmp[0..n]) catch return SecurityError.HandshakeFailed,
+                                    }
+                                },
+                            }
+                        },
+                        .client => |*cli| {
+                            const step = cli.stepHandshake(now_sec, &rs.tx_buf) catch |err| {
+                                return switch (err) {
+                                    error.AuthenticationFailed, error.CertificateVerifyFailed => SecurityError.CertificateVerifyFailed,
+                                    else => SecurityError.HandshakeFailed,
+                                };
+                            };
+                            switch (step) {
+                                .complete => {
+                                    rs.handshake_complete = true;
+                                    slot.handshake_done = true;
+                                    return .complete;
+                                },
+                                .write_data => |n| {
+                                    rs.tx_len = n;
+                                    rs.tx_off = 0;
+                                    if (cli.state == .established) rs.handshake_complete = true;
+                                    if (!try bioWriteAll(&slot.bio, rs.tx_buf[0..rs.tx_len], &rs.tx_off)) {
+                                        return .want_write;
+                                    }
+                                    rs.tx_len = 0;
+                                    rs.tx_off = 0;
+                                    if (rs.handshake_complete) {
+                                        slot.handshake_done = true;
+                                        return .complete;
+                                    }
+                                },
+                                .need_more => {
+                                    var tmp: [4096]u8 = undefined;
+                                    switch (try bioReadSome(&slot.bio, &tmp)) {
+                                        .want_read => return .want_read,
+                                        .eof => return SecurityError.HandshakeFailed,
+                                        .data => |n| _ = cli.feed(tmp[0..n]) catch return SecurityError.HandshakeFailed,
+                                    }
+                                },
+                            }
+                        },
+                    }
                 }
                 return SecurityError.HandshakeFailed;
             },
@@ -311,6 +443,38 @@ pub const SecurityLayer = union(enum) {
                 slot.last_tls_err = rc;
                 return SecurityError.TlsWriteFailed;
             },
+            .reality => |handle| {
+                const slot = try pool.getSlot(handle);
+                const rs = &(slot.reality orelse return SecurityError.InvalidSlot);
+
+                if (rs.tx_off < rs.tx_len) {
+                    const flushed = try realityWriteBioOrFd(&slot.bio, fd, rs.tx_buf[0..rs.tx_len], &rs.tx_off);
+                    if (!flushed) return .want_write;
+                    const prev_consumed = rs.tx_plain_consumed;
+                    rs.tx_len = 0;
+                    rs.tx_off = 0;
+                    rs.tx_plain_consumed = 0;
+                    if (prev_consumed > 0) return .{ .written = prev_consumed };
+                }
+
+                if (data.len == 0) return .{ .written = 0 };
+                const enc = switch (rs.session) {
+                    .server => |*srv| srv.encryptRecord(data, &rs.tx_buf),
+                    .client => |*cli| cli.encryptRecord(data, &rs.tx_buf),
+                } catch return SecurityError.TlsWriteFailed;
+
+                rs.tx_len = enc.written;
+                rs.tx_off = 0;
+                rs.tx_plain_consumed = enc.consumed;
+
+                const flushed = try realityWriteBioOrFd(&slot.bio, fd, rs.tx_buf[0..rs.tx_len], &rs.tx_off);
+                if (!flushed) return .want_write;
+
+                rs.tx_len = 0;
+                rs.tx_off = 0;
+                rs.tx_plain_consumed = 0;
+                return .{ .written = enc.consumed };
+            },
         }
     }
 
@@ -337,6 +501,87 @@ pub const SecurityLayer = union(enum) {
                 slot.last_tls_err = rc;
                 return SecurityError.TlsReadFailed;
             },
+            .reality => |handle| {
+                const slot = try pool.getSlot(handle);
+                const rs = &(slot.reality orelse return SecurityError.InvalidSlot);
+
+                if (!rs.drained_hs_recv) {
+                    rs.drained_hs_recv = true;
+                    switch (rs.session) {
+                        .server => |*srv| {
+                            if (srv.recv_len > 0) {
+                                const take = @min(srv.recv_len, rs.rx_buf.len - rs.rx_len);
+                                @memcpy(rs.rx_buf[rs.rx_len .. rs.rx_len + take], srv.recv_buf[0..take]);
+                                rs.rx_len += take;
+                                srv.recv_len = 0;
+                            }
+                        },
+                        .client => |*cli| {
+                            if (cli.recv_len > 0) {
+                                const take = @min(cli.recv_len, rs.rx_buf.len - rs.rx_len);
+                                @memcpy(rs.rx_buf[rs.rx_len .. rs.rx_len + take], cli.recv_buf[0..take]);
+                                rs.rx_len += take;
+                                cli.recv_len = 0;
+                            }
+                        },
+                    }
+                }
+
+                if (rs.plain_off < rs.plain_len) {
+                    const avail = rs.plain_len - rs.plain_off;
+                    const take = @min(out.len, avail);
+                    @memcpy(out[0..take], rs.plain_buf[rs.plain_off .. rs.plain_off + take]);
+                    rs.plain_off += take;
+                    if (rs.plain_off == rs.plain_len) {
+                        rs.plain_off = 0;
+                        rs.plain_len = 0;
+                    }
+                    return .{ .data = take };
+                }
+
+                while (true) {
+                    if (rs.rx_len >= reality.TLS_RECORD_HEADER_LEN) {
+                        const dec = switch (rs.session) {
+                            .server => |*srv| srv.decryptRecord(rs.rx_buf[0..rs.rx_len], &rs.plain_buf),
+                            .client => |*cli| cli.decryptRecord(rs.rx_buf[0..rs.rx_len], &rs.plain_buf),
+                        } catch return SecurityError.TlsReadFailed;
+
+                        switch (dec) {
+                            .data => |d| {
+                                const rem = rs.rx_len - d.consumed;
+                                if (rem > 0) {
+                                    std.mem.copyForwards(u8, rs.rx_buf[0..rem], rs.rx_buf[d.consumed..rs.rx_len]);
+                                }
+                                rs.rx_len = rem;
+                                const take = @min(out.len, d.written);
+                                @memcpy(out[0..take], rs.plain_buf[0..take]);
+                                if (take < d.written) {
+                                    rs.plain_off = take;
+                                    rs.plain_len = d.written;
+                                }
+                                return .{ .data = take };
+                            },
+                            .eof => return .eof,
+                            .need_more => {},
+                        }
+                    }
+
+                    if (rs.rx_eof) {
+                        return if (rs.rx_len == 0) .eof else SecurityError.TlsReadFailed;
+                    }
+
+                    if (rs.rx_len == rs.rx_buf.len) return SecurityError.TlsReadFailed;
+
+                    switch (try realityReadBioOrFd(&slot.bio, fd, rs.rx_buf[rs.rx_len..])) {
+                        .want_read => return .want_read,
+                        .eof => {
+                            rs.rx_eof = true;
+                            return if (rs.rx_len == 0) .eof else SecurityError.TlsReadFailed;
+                        },
+                        .data => |n| rs.rx_len += n,
+                    }
+                }
+            },
         }
     }
 
@@ -362,9 +607,136 @@ pub const SecurityLayer = union(enum) {
                 slot.last_tls_err = rc;
                 return .closed;
             },
+            .reality => |handle| {
+                const slot = try pool.getSlot(handle);
+                const rs = &(slot.reality orelse return SecurityError.InvalidSlot);
+                if (!slot.close_started) {
+                    slot.close_started = true;
+                    slot.close_deadline_ms = now_ms + CLOSE_NOTIFY_TIMEOUT_MS;
+                    if (rs.tx_len == 0) {
+                        const n = switch (rs.session) {
+                            .server => |*srv| srv.encryptCloseNotify(&rs.tx_buf) catch 0,
+                            .client => |*cli| cli.encryptCloseNotify(&rs.tx_buf) catch 0,
+                        };
+                        rs.tx_len = n;
+                        rs.tx_off = 0;
+                    }
+                }
+                if (slot.close_deadline_ms) |deadline_ms| {
+                    if (now_ms >= deadline_ms) return .timed_out;
+                }
+                if (rs.tx_off < rs.tx_len) {
+                    const flushed = bioWriteAll(&slot.bio, rs.tx_buf[0..rs.tx_len], &rs.tx_off) catch return .closed;
+                    if (!flushed) return .want_write;
+                    rs.tx_len = 0;
+                    rs.tx_off = 0;
+                }
+                return .closed;
+            },
         }
     }
 };
+
+fn bioWriteAll(bio: *BioContext, buf: []const u8, off: *usize) SecurityError!bool {
+    bio.want_write = false;
+    while (off.* < buf.len) {
+        switch (bio.backend) {
+            .none => return SecurityError.IoFailed,
+            .fd => |fd| {
+                const res = sys.writeSocket(fd, buf[off.*..]) catch return SecurityError.IoFailed;
+                switch (res) {
+                    .Ok => |n| {
+                        if (n == 0) return SecurityError.BrokenPipe;
+                        off.* += n;
+                    },
+                    .WouldBlock => {
+                        bio.want_write = true;
+                        return false;
+                    },
+                    .BrokenPipe => return SecurityError.BrokenPipe,
+                    .Reset => return SecurityError.ConnectionReset,
+                }
+            },
+            .ring => |pair| {
+                const n = pair.tx.write(buf[off.*..]);
+                if (n == 0) {
+                    bio.want_write = true;
+                    return false;
+                }
+                off.* += n;
+            },
+        }
+    }
+    return true;
+}
+
+const BioReadRes = union(enum) {
+    data: usize,
+    eof,
+    want_read,
+};
+
+fn bioReadSome(bio: *BioContext, out: []u8) SecurityError!BioReadRes {
+    bio.want_read = false;
+    switch (bio.backend) {
+        .none => return SecurityError.IoFailed,
+        .fd => |fd| {
+            const res = sys.readSocket(fd, out) catch return SecurityError.IoFailed;
+            return switch (res) {
+                .Ok => |n| if (n == 0) .eof else .{ .data = n },
+                .Eof => .eof,
+                .WouldBlock => {
+                    bio.want_read = true;
+                    return .want_read;
+                },
+                .Reset => .eof,
+            };
+        },
+        .ring => |pair| {
+            const n = pair.rx.read(out);
+            if (n == 0) {
+                if (pair.rx.eof) return .eof;
+                bio.want_read = true;
+                return .want_read;
+            }
+            return .{ .data = n };
+        },
+    }
+}
+
+fn realityWriteBioOrFd(bio: *BioContext, fd: sys.Fd, buf: []const u8, off: *usize) SecurityError!bool {
+    if (bio.backend == .ring) {
+        return bioWriteAll(bio, buf, off);
+    }
+    const target_fd = if (bio.backend == .fd) bio.backend.fd else fd;
+    while (off.* < buf.len) {
+        const res = sys.writeSocket(target_fd, buf[off.*..]) catch return SecurityError.IoFailed;
+        switch (res) {
+            .Ok => |n| {
+                if (n == 0) return SecurityError.BrokenPipe;
+                off.* += n;
+            },
+            .WouldBlock => return false,
+            .BrokenPipe => return SecurityError.BrokenPipe,
+            .Reset => return SecurityError.ConnectionReset,
+        }
+    }
+    return true;
+}
+
+fn realityReadBioOrFd(bio: *BioContext, fd: sys.Fd, out: []u8) SecurityError!BioReadRes {
+    if (bio.backend == .ring) {
+        return bioReadSome(bio, out);
+    }
+    const target_fd = if (bio.backend == .fd) bio.backend.fd else fd;
+    const res = sys.readSocket(target_fd, out) catch return SecurityError.IoFailed;
+    return switch (res) {
+        .Ok => |n| if (n == 0) .eof else .{ .data = n },
+        .Eof => .eof,
+        .WouldBlock => .want_read,
+        .Reset => .eof,
+    };
+}
 
 fn bioSend(ctx_ptr: ?*anyopaque, buf: [*c]const u8, len: usize) callconv(.c) c_int {
     if (!tls_enabled) return -1;

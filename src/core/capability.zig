@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 
 /// Traffic direction for a capability tuple.
 pub const Direction = enum {
@@ -13,6 +14,7 @@ pub const Protocol = enum {
     l4_udp,
     socks5,
     vless,
+    ss2022,
     direct,
     block,
 };
@@ -35,6 +37,24 @@ pub const Security = enum {
 pub const Flow = enum {
     none,
     vision,
+
+    pub fn jsonParse(
+        allocator: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!Flow {
+        _ = allocator;
+        _ = options;
+        const tok = try source.next();
+        switch (tok) {
+            .string, .allocated_string => |s| {
+                if (s.len == 0 or std.mem.eql(u8, s, "none")) return .none;
+                if (std.mem.eql(u8, s, "vision") or std.mem.eql(u8, s, "xtls-rprx-vision")) return .vision;
+                return error.InvalidEnumTag;
+            },
+            else => return error.UnexpectedToken,
+        }
+    }
 };
 
 /// Transport-layer IP protocol family.
@@ -65,6 +85,7 @@ pub const CapabilityState = enum {
 pub const CompiledCapabilities = struct {
     has_tls: bool = false,
     has_reality: bool = false,
+    has_ss2022: bool = false,
     has_httpupgrade: bool = false,
     has_ws: bool = false,
     has_vless: bool = false,
@@ -73,6 +94,9 @@ pub const CompiledCapabilities = struct {
     /// Returns capabilities compiled into the current build target.
     pub fn current() CompiledCapabilities {
         return .{
+            .has_tls = build_options.tls != .none,
+            .has_reality = true,
+            .has_ss2022 = build_options.with_ss2022,
             .has_httpupgrade = true,
             .has_ws = true,
             .has_vless = true,
@@ -127,6 +151,12 @@ pub fn validate(tuple: CapabilityTuple, compiled: CompiledCapabilities) Capabili
                 .tls => if (!compiled.has_tls) return CapabilityError.TlsNotCompiled,
                 .reality => return CapabilityError.UnsupportedSecurity,
             }
+        },
+        .ss2022 => {
+            if (!compiled.has_ss2022) return CapabilityError.UnsupportedProtocol;
+            if (tuple.transport != .raw) return CapabilityError.UnsupportedTransport;
+            if (tuple.security != .plain) return CapabilityError.UnsupportedSecurity;
+            if (tuple.flow != .none) return CapabilityError.UnsupportedFlow;
         },
         .direct, .block => {
             if (tuple.direction != .outbound) return CapabilityError.UnsupportedDirectionForProtocol;

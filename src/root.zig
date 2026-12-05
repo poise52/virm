@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 
 pub const platform = struct {
     pub const sys = @import("platform/sys.zig");
@@ -28,6 +29,7 @@ pub const adapter = struct {
     pub const l4_udp = @import("adapter/l4_udp.zig");
     pub const socks5 = @import("adapter/socks5.zig");
     pub const vless = @import("adapter/vless.zig");
+    pub const ss2022 = @import("adapter/ss2022.zig");
 };
 
 pub const net = struct {
@@ -38,6 +40,8 @@ pub const protocol = struct {
     pub const socks5 = @import("protocol/socks5.zig");
     pub const socks5_udp = @import("protocol/socks5_udp.zig");
     pub const vless = @import("protocol/vless.zig");
+    pub const vision = @import("protocol/vision.zig");
+    pub const ss2022 = if (build_options.with_ss2022) @import("protocol/ss2022.zig") else struct {};
 };
 
 pub const routing = struct {
@@ -47,6 +51,7 @@ pub const routing = struct {
 pub const security = struct {
     pub const pool = @import("security/pool.zig");
     pub const layer = @import("security/layer.zig");
+    pub const reality = @import("security/reality.zig");
 };
 
 pub const transport = struct {
@@ -89,6 +94,8 @@ pub const Socks5Server = adapter.socks5.Socks5Server;
 pub const VlessServer = adapter.vless.VlessServer;
 pub const VlessOutboundConn = adapter.vless.VlessOutboundConn;
 pub const VlessForwardServer = adapter.vless.VlessForwardServer;
+pub const Ss2022TcpServer = adapter.ss2022.Ss2022TcpServer;
+pub const Ss2022UdpServer = adapter.ss2022.Ss2022UdpServer;
 
 pub const UdpAssociation = net.udp_association.UdpAssociation;
 pub const AssociationState = net.udp_association.AssociationState;
@@ -110,6 +117,8 @@ pub const SecurityLayer = security.layer.SecurityLayer;
 pub fn compiledCapabilities() core.capability.CompiledCapabilities {
     return .{
         .has_tls = security.pool.tls_enabled,
+        .has_reality = true,
+        .has_ss2022 = build_options.with_ss2022,
         .has_httpupgrade = true,
         .has_ws = true,
         .has_vless = true,
@@ -137,17 +146,21 @@ test {
     std.testing.refAllDecls(adapter.l4_udp);
     std.testing.refAllDecls(adapter.socks5);
     std.testing.refAllDecls(adapter.vless);
+    std.testing.refAllDecls(adapter.ss2022);
     std.testing.refAllDecls(net);
     std.testing.refAllDecls(net.udp_association);
     std.testing.refAllDecls(protocol);
     std.testing.refAllDecls(protocol.socks5);
     std.testing.refAllDecls(protocol.socks5_udp);
     std.testing.refAllDecls(protocol.vless);
+    std.testing.refAllDecls(protocol.vision);
+    std.testing.refAllDecls(protocol.ss2022);
     std.testing.refAllDecls(routing);
     std.testing.refAllDecls(routing.router);
     std.testing.refAllDecls(security);
     std.testing.refAllDecls(security.pool);
     std.testing.refAllDecls(security.layer);
+    std.testing.refAllDecls(security.reality);
     std.testing.refAllDecls(transport);
     std.testing.refAllDecls(transport.httpupgrade);
     std.testing.refAllDecls(transport.ws);

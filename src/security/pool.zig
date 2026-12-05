@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const config = @import("../core/config.zig");
 const sys = @import("../platform/sys.zig");
+pub const reality = @import("reality.zig");
 
 pub const tls_enabled: bool = (build_options.tls != .none);
 
@@ -94,7 +95,26 @@ pub const BioContext = struct {
     want_write: bool = false,
 };
 
-/// Per-connection TLS state held in a `SecurityPool` slot.
+pub const RealitySlotState = struct {
+    session: union(enum) {
+        server: reality.RealityServerSession,
+        client: reality.RealityClientSession,
+    },
+    tx_buf: [reality.MAX_RECORD_PAYLOAD_LEN + reality.TLS_RECORD_HEADER_LEN]u8 = undefined,
+    tx_len: usize = 0,
+    tx_off: usize = 0,
+    tx_plain_consumed: usize = 0,
+    rx_buf: [reality.MAX_RECORD_PAYLOAD_LEN + reality.TLS_RECORD_HEADER_LEN]u8 = undefined,
+    rx_len: usize = 0,
+    rx_eof: bool = false,
+    plain_buf: [reality.MAX_RECORD_PAYLOAD_LEN]u8 = undefined,
+    plain_off: usize = 0,
+    plain_len: usize = 0,
+    handshake_complete: bool = false,
+    drained_hs_recv: bool = false,
+};
+
+/// Per-connection TLS/REALITY state held in a `SecurityPool` slot.
 pub const TlsSlot = struct {
     ssl: if (tls_enabled) c.mbedtls_ssl_context else void = if (tls_enabled) undefined else {},
     conf: if (tls_enabled) c.mbedtls_ssl_config else void = if (tls_enabled) undefined else {},
@@ -102,6 +122,7 @@ pub const TlsSlot = struct {
     own_cert: if (tls_enabled) ?c.mbedtls_x509_crt else void = if (tls_enabled) null else {},
     own_key: if (tls_enabled) ?c.mbedtls_pk_context else void = if (tls_enabled) null else {},
     alpn_ptrs: [9]?[*:0]const u8 = @splat(null),
+    reality: ?RealitySlotState = null,
     bio: BioContext = .{},
     ssl_initialized: bool = false,
     conf_initialized: bool = false,
@@ -336,7 +357,6 @@ pub const SecurityPool = struct {
     }
 
     pub fn acquire(self: *SecurityPool) SecurityPoolError!TlsSlotHandle {
-        if (!tls_enabled) return SecurityPoolError.TlsDisabled;
         if (self.free_count == 0) return SecurityPoolError.PoolExhausted;
 
         self.free_count -= 1;

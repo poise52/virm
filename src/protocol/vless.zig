@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const addr_mod = @import("../core/address.zig");
+const vision = @import("vision.zig");
 
 pub const VLESS_VERSION: u8 = 0x00;
 pub const MAX_DOMAIN_LEN: usize = addr_mod.MAX_DOMAIN_LEN;
@@ -130,11 +131,14 @@ pub const VlessRequest = struct {
     uuid: [16]u8,
     command: Command,
     endpoint: Endpoint,
+    addons: vision.Addons = .{},
 };
 
-/// Returns exact wire length of a VLESS v0 request header (with empty addons).
+/// Returns exact wire length of a VLESS v0 request header.
 pub fn requestWireLen(req: VlessRequest) usize {
-    return 1 + 16 + 1 + 1 + req.endpoint.vlessWireLen();
+    var tmp: [255]u8 = undefined;
+    const addons_slice = vision.encodeAddons(&tmp, req.addons) catch &.{};
+    return 1 + 16 + 1 + addons_slice.len + 1 + req.endpoint.vlessWireLen();
 }
 
 /// Encodes a VLESS v0 request header into `buf`.
@@ -142,15 +146,21 @@ pub fn encodeRequest(buf: []u8, req: VlessRequest) VlessError![]const u8 {
     if (req.command != .tcp and req.command != .udp) {
         return error.UnsupportedCommand;
     }
-    const needed = requestWireLen(req);
+    var addons_buf: [255]u8 = undefined;
+    const addons_slice = vision.encodeAddons(&addons_buf, req.addons) catch return error.UnsupportedAddons;
+    const needed = 1 + 16 + 1 + addons_slice.len + 1 + req.endpoint.vlessWireLen();
     if (buf.len < needed) return error.BufferTooSmall;
 
     buf[0] = VLESS_VERSION;
     @memcpy(buf[1..17], &req.uuid);
-    buf[17] = 0x00; // AddonsLen
-    buf[18] = @backingInt(req.command);
-    const written = req.endpoint.encodeVless(buf[19..]) catch return error.BufferTooSmall;
-    return buf[0 .. 19 + written];
+    buf[17] = @intCast(addons_slice.len);
+    if (addons_slice.len > 0) {
+        @memcpy(buf[18 .. 18 + addons_slice.len], addons_slice);
+    }
+    const cmd_off = 18 + addons_slice.len;
+    buf[cmd_off] = @backingInt(req.command);
+    const written = req.endpoint.encodeVless(buf[cmd_off + 1 ..]) catch return error.BufferTooSmall;
+    return buf[0 .. cmd_off + 1 + written];
 }
 
 pub const RequestParseResult = union(enum) {
@@ -170,25 +180,30 @@ pub fn expectedRequestLen(slice: []const u8) ?usize {
     if (slice.len < 1) return null;
     if (slice[0] != VLESS_VERSION) return 1;
     if (slice.len < 18) return null;
-    if (slice[17] != 0x00) return 18;
-    if (slice.len < 19) return null;
+    const addons_len: usize = slice[17];
+    const cmd_off = 18 + addons_len;
+    if (addons_len > 0) {
+        if (slice.len < cmd_off) return null;
+        _ = vision.decodeAddons(slice[18..cmd_off]) catch return cmd_off;
+    }
+    if (slice.len < cmd_off + 1) return null;
 
-    const cmd = slice[18];
-    if (cmd != @backingInt(Command.tcp) and cmd != @backingInt(Command.udp)) return 19;
+    const cmd = slice[cmd_off];
+    if (cmd != @backingInt(Command.tcp) and cmd != @backingInt(Command.udp)) return cmd_off + 1;
 
-    // Need Port(2) + ATYP(1) at offset 19..22.
-    if (slice.len < 22) return null;
-    const atyp = slice[21];
+    // Need Port(2) + ATYP(1) at offset cmd_off+1..cmd_off+4.
+    if (slice.len < cmd_off + 4) return null;
+    const atyp = slice[cmd_off + 3];
     switch (atyp) {
-        @backingInt(AddressType.ipv4) => return 22 + 4,
-        @backingInt(AddressType.ipv6) => return 22 + 16,
+        @backingInt(AddressType.ipv4) => return cmd_off + 4 + 4,
+        @backingInt(AddressType.ipv6) => return cmd_off + 4 + 16,
         @backingInt(AddressType.domain) => {
-            if (slice.len < 23) return null;
-            const dlen = slice[22];
-            if (dlen == 0) return 23;
-            return 23 + @as(usize, dlen);
+            if (slice.len < cmd_off + 5) return null;
+            const dlen = slice[cmd_off + 4];
+            if (dlen == 0) return cmd_off + 5;
+            return cmd_off + 5 + @as(usize, dlen);
         },
-        else => return 22,
+        else => return cmd_off + 4,
     }
 }
 
@@ -199,25 +214,33 @@ pub fn parseRequest(data: []const u8) RequestParseResult {
         return .{ .err = .{ .code = .unsupported_version, .consumed = 1 } };
     }
     if (data.len < 18) return .{ .need_more = 18 - data.len };
-    if (data[17] != 0x00) {
-        return .{ .err = .{ .code = .unsupported_addons, .consumed = 18 } };
-    }
-    if (data.len < 19) return .{ .need_more = 1 };
+    const addons_len: usize = data[17];
+    const cmd_off = 18 + addons_len;
+    if (data.len < cmd_off) return .{ .need_more = cmd_off - data.len };
 
-    const cmd: Command = switch (data[18]) {
+    const addons = if (addons_len > 0)
+        vision.decodeAddons(data[18..cmd_off]) catch {
+            return .{ .err = .{ .code = .unsupported_addons, .consumed = 18 } };
+        }
+    else
+        vision.Addons{};
+
+    if (data.len < cmd_off + 1) return .{ .need_more = 1 };
+
+    const cmd: Command = switch (data[cmd_off]) {
         @backingInt(Command.tcp) => .tcp,
         @backingInt(Command.udp) => .udp,
-        else => return .{ .err = .{ .code = .unsupported_command, .consumed = 19 } },
+        else => return .{ .err = .{ .code = .unsupported_command, .consumed = cmd_off + 1 } },
     };
 
-    if (data.len < 22) return .{ .need_more = 22 - data.len };
+    if (data.len < cmd_off + 4) return .{ .need_more = (cmd_off + 4) - data.len };
 
-    const dec = Endpoint.decodeVless(data[19..]) catch |err| switch (err) {
+    const dec = Endpoint.decodeVless(data[cmd_off + 1 ..]) catch |err| switch (err) {
         error.UnsupportedAddressType => {
-            return .{ .err = .{ .code = .unsupported_address_type, .consumed = 22 } };
+            return .{ .err = .{ .code = .unsupported_address_type, .consumed = cmd_off + 4 } };
         },
         error.InvalidLength => {
-            return .{ .err = .{ .code = .malformed_domain, .consumed = 23 } };
+            return .{ .err = .{ .code = .malformed_domain, .consumed = cmd_off + 5 } };
         },
         error.UnexpectedEof => {
             const need = if (expectedRequestLen(data)) |req_len| req_len - data.len else 1;
@@ -232,8 +255,9 @@ pub fn parseRequest(data: []const u8) RequestParseResult {
                 .uuid = data[1..17].*,
                 .command = cmd,
                 .endpoint = dec.endpoint,
+                .addons = addons,
             },
-            .consumed = 19 + dec.consumed,
+            .consumed = cmd_off + 1 + dec.consumed,
         },
     };
 }

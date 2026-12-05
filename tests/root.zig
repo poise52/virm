@@ -10,6 +10,8 @@ pub const tls_test = @import("tls_test.zig");
 pub const vless_test = @import("vless_test.zig");
 pub const transport_test = @import("transport_test.zig");
 pub const control_test = @import("control_test.zig");
+pub const reality_test = @import("reality_test.zig");
+pub const ss2022_test = @import("ss2022_test.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -23,4 +25,6 @@ test {
     std.testing.refAllDecls(vless_test);
     std.testing.refAllDecls(transport_test);
     std.testing.refAllDecls(control_test);
+    std.testing.refAllDecls(reality_test);
+    std.testing.refAllDecls(ss2022_test);
 }

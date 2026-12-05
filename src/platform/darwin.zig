@@ -624,6 +624,12 @@ pub fn getMonotonicMs() i64 {
     return (@as(i64, ts.sec) * 1000) + @divTrunc(ts.nsec, 1_000_000);
 }
 
+pub fn getRealtimeSec() i64 {
+    var ts: timespec = undefined;
+    _ = std.c.clock_gettime(.REALTIME, &ts);
+    return @intCast(ts.sec);
+}
+
 test "Darwin socket options and nonblocking loopback lifecycle" {
     const listener = try createNonBlockingTcpSocket();
     defer closeSocket(listener);

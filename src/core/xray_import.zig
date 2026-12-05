@@ -330,7 +330,7 @@ fn translateOutbounds(
             .transport = cfg.effectiveTransport(),
             .security = cfg.effectiveSecurity(),
             .flow = cfg.flow,
-            .network = cfg.network,
+            .network = cfg.effectiveNetwork(),
         }, compiled_caps);
 
         out[i] = cfg;

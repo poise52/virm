@@ -17,6 +17,7 @@ const L4TcpServer = virm.L4TcpServer;
 const L4UdpServer = virm.L4UdpServer;
 const VlessServer = virm.VlessServer;
 const VlessForwardServer = virm.VlessForwardServer;
+const Ss2022TcpServer = virm.Ss2022TcpServer;
 const DirectOptions = virm.adapter.l4_tcp.DirectOptions;
 const UserRegistry = virm.UserRegistry;
 const CommandQueue = virm.CommandQueue;
@@ -333,6 +334,69 @@ fn runVlessForward(
     }
 }
 
+fn runSs2022Inbound(
+    runtime_alloc: std.mem.Allocator,
+    listen_str: []const u8,
+    listen_info: anytype,
+    router: Router,
+    cfg: virm.WorkerConfig,
+    method_str: []const u8,
+    password: []const u8,
+    direct_opts: DirectOptions,
+) !void {
+    if (!virm.adapter.ss2022.enabled) return capability.CapabilityError.UnsupportedProtocol;
+    const ss_mod = virm.adapter.ss2022.ss2022;
+    const method = ss_mod.Method.fromString(method_str) orelse return error.InvalidConfig;
+    const psk = try ss_mod.Psk.fromBase64(method, password);
+
+    const listener_fd = try sys.createNonBlockingTcpSocket(listen_info.family);
+    defer sys.closeSocket(listener_fd);
+    try sys.setReuseAddress(listener_fd);
+    try sys.bindSocket(listener_fd, listen_info.sa.asSockAddr(), listen_info.sa.len);
+    try sys.listenSocket(listener_fd, 128);
+
+    var server = try Ss2022TcpServer.init(runtime_alloc, listener_fd, router, cfg, .{
+        .psk = psk,
+        .direct_opts = direct_opts,
+    });
+    defer server.deinit();
+
+    std.debug.print("virm listening on {s} (mode=ss2022, method={s})\n", .{ listen_str, method_str });
+
+    while (true) {
+        _ = server.step(500) catch |err| {
+            std.debug.print("Reactor step error: {s}\n", .{@errorName(err)});
+            break;
+        };
+    }
+}
+
+fn parseKey32(text: []const u8) ![32]u8 {
+    var out: [32]u8 = undefined;
+    if (text.len == 64) {
+        _ = try std.fmt.hexToBytes(&out, text);
+        return out;
+    }
+    const dec = std.base64.url_safe_no_pad.Decoder;
+    if ((dec.calcSizeForSlice(text) catch 999) == 32) {
+        try dec.decode(&out, text);
+        return out;
+    }
+    const std_dec = std.base64.standard.Decoder;
+    if ((std_dec.calcSizeForSlice(text) catch 999) == 32) {
+        try std_dec.decode(&out, text);
+        return out;
+    }
+    return error.InvalidConfig;
+}
+
+fn parseShortId8(text: []const u8) ![8]u8 {
+    var out: [8]u8 = @splat(0);
+    if (text.len == 0 or text.len > 16 or text.len % 2 != 0) return error.InvalidConfig;
+    _ = try std.fmt.hexToBytes(out[0 .. text.len / 2], text);
+    return out;
+}
+
 fn buildAlpnSlices(arena: std.mem.Allocator, alpn: []const []const u8) ![]const [:0]const u8 {
     if (alpn.len == 0) return &.{};
     const out = try arena.alloc([:0]const u8, alpn.len);
@@ -487,17 +551,27 @@ pub fn main(init: std.process.Init) !void {
                         const srv_ep = try Endpoint.parse(out.server_addr.?);
                         const uuid = try virm.protocol.vless.parseUuidOrString(out.uuid.?);
                         const alpn = try buildAlpnSlices(cli_arena, out.tls.alpn);
+                        const is_reality = out.effectiveSecurity() == .reality;
+                        const reality_opts: virm.adapter.vless.VlessOutboundRealityOptions = if (is_reality) .{
+                            .enabled = true,
+                            .public_key = try parseKey32(out.reality.public_key.?),
+                            .short_id = try parseShortId8(out.reality.short_id.?),
+                            .server_name = out.reality.server_name orelse "",
+                            .fingerprint = if (std.mem.eql(u8, out.reality.fingerprint, "firefox")) .firefox else .chrome,
+                        } else .{};
                         try runVlessForward(runtime_alloc, inb.listen, listen_info, t_str, target_ep, cfg, .{
                             .server_addr = srv_ep,
                             .uuid = uuid,
                             .direct_opts = direct_opts,
                             .prefer_ipv6 = prefer_ipv6,
+                            .vision = out.flow == .vision,
                             .tls = .{
                                 .enabled = out.effectiveSecurity() == .tls,
                                 .sni = out.tls.sni,
                                 .alpn_protocols = alpn,
                                 .ca_bundle_path = out.tls.ca_path,
                             },
+                            .reality = reality_opts,
                         });
                         return;
                     }
@@ -532,18 +606,58 @@ pub fn main(init: std.process.Init) !void {
                 else
                     null;
                 const alpn = try buildAlpnSlices(cli_arena, inb.tls.alpn);
+                const is_reality = inb.effectiveSecurity() == .reality;
+                var reality_opts: virm.adapter.vless.VlessInboundRealityOptions = .{};
+                if (is_reality) {
+                    const sid_count = inb.reality.short_ids.len + @as(usize, if (inb.reality.short_id != null) 1 else 0);
+                    const sids = try cli_arena.alloc([8]u8, sid_count);
+                    var si: usize = 0;
+                    if (inb.reality.short_id) |sid| {
+                        sids[si] = try parseShortId8(sid);
+                        si += 1;
+                    }
+                    for (inb.reality.short_ids) |sid| {
+                        sids[si] = try parseShortId8(sid);
+                        si += 1;
+                    }
+                    const sn_count = inb.reality.server_names.len + @as(usize, if (inb.reality.server_name != null) 1 else 0);
+                    const sns = try cli_arena.alloc([]const u8, sn_count);
+                    var sni_idx: usize = 0;
+                    if (inb.reality.server_name) |sn| {
+                        sns[sni_idx] = sn;
+                        sni_idx += 1;
+                    }
+                    for (inb.reality.server_names) |sn| {
+                        sns[sni_idx] = sn;
+                        sni_idx += 1;
+                    }
+                    reality_opts = .{
+                        .enabled = true,
+                        .private_key = try parseKey32(inb.reality.private_key.?),
+                        .short_ids = sids,
+                        .server_names = sns,
+                        .dest = try Endpoint.parse(inb.reality.dest.?),
+                        .max_time_diff_sec = inb.reality.max_time_diff_sec,
+                    };
+                }
                 try runVlessInbound(runtime_alloc, init.io, inb.listen, listen_info, router, cfg, .{
                     .users = uuids,
+                    .vision = inb.flow == .vision,
                     .tls = .{
                         .enabled = tls_enabled,
                         .cert_pem = cert_pem,
                         .key_pem = key_pem,
                         .alpn_protocols = alpn,
                     },
+                    .reality = reality_opts,
                     .dns_config = dns_cfg,
                     .direct_opts = direct_opts,
                     .prefer_ipv6 = prefer_ipv6,
                 }, control_socket_path, active_cfg_path, is_xray, profile, snap, inb.flow);
+            },
+            .ss2022 => {
+                const router = try buildRouter(cli_arena, snap.engine);
+                try runSs2022Inbound(runtime_alloc, inb.listen, listen_info, router, cfg, inb.method.?, inb.password.?, direct_opts);
             },
             else => return capability.CapabilityError.UnsupportedProtocol,
         }
