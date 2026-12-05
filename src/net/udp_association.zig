@@ -1,86 +1,20 @@
-//! SOCKS5 UDP Association Model (RFC 1928 Section 4 & 7)
+//! SOCKS5 UDP Association State Model (RFC 1928 Section 4 & 7)
 //!
-//! Pure state model for a SOCKS5 UDP association over a controlling TCP session.
-//! Receives monotonic `now_ms` without wall-clock dependencies.
-//!
-//! Virm Policy (IPv4 Runtime):
-//! 1. The expected client IP is strictly derived from the controlling TCP peer IP.
-//!    Non-matching explicitly declared client IPs are rejected with `ClientIpMismatch`.
-//!    An address of all zeros (0.0.0.0) is accepted and bound to the TCP peer IP.
-//! 2. If a non-zero UDP port was requested during handshake, the client endpoint is pinned immediately.
-//!    If port 0 was requested, the port is pinned upon receiving the first valid SOCKS5 UDP datagram.
-//! 3. Invalid datagrams (malformed headers or dropped fragments) never pin the port and never renew the idle deadline.
-//! 4. Once bound, switching client IP or port is strictly forbidden; mismatched packets are dropped.
-//! 5. TCP EOF, TCP reset, explicit cancellation, or idle timeout transition the association to `closed`.
-//!    Re-closing is safe and idempotent. Once closed, no subsequent events can revive the association.
-//!
-//! ============================================================================
-//! Runtime Contract for M1b.2 (kqueue UDP Relay Engine)
-//! ============================================================================
-//! 1. Scope & Protocol Boundaries:
-//!    - Target runtime scope for M1b.2 is macOS / kqueue / IPv4 Direct UDP relaying.
-//!    - Syntactic codec in `socks5_udp.zig` supports all ATYP (IPv4, IPv6, Domain up to 255 bytes).
-//!    - Datagrams destined to Domain or IPv6 are safely dropped at runtime without DNS fallback
-//!      or IPv6 outbound until async DNS resolution and IPv6 sockets are added in future milestones.
-//!
-//! 2. Socket Topology & Resource Budgets:
-//!    - Each association owns one dedicated non-blocking inbound relay socket and one outbound target socket.
-//!    - Distinct announced BND endpoints and generation-checked inbound fd tokens identify the association
-//!      before source validation or lazy port pinning, including same-peer-IP requests of 0.0.0.0:0.
-//!    - Both sockets must be bound and registered before success; setup failure rolls back acquired resources.
-//!    - TCP close, cancellation, or timeout unregisters and closes both owned UDP sockets and clears mappings.
-//!    - Global capacity cap: MAX_UDP_ASSOCIATIONS = 256. Overflow handshakes rejected with REP = 0x01 / 0x05.
-//!    - UDP FD budget: 2 * 256 = 512. Up to 256 TCP control fds and service listener/reactor fds are separate.
-//!    - Target mappings: MAX_TARGET_MAPPINGS = 64 per association with LRU eviction and idle cleanup.
-//!
-//! 3. Buffer Limits, Wire vs. Payload Size, and Datagram Atomicity:
-//!    - WorkerBufferPool provides 16 KiB buffers (BUFFER_SIZE = 16384 bytes).
-//!    - Wire capacity is 16384 bytes; maximum target response payload for IPv4 is 16374 bytes
-//!      (16384 - 10 bytes SOCKS5 IPv4 header). Payloads exceeding 16374 bytes are dropped.
-//!    - Datagrams are strictly atomic: truncated datagrams (MSG_TRUNC or bytes > 16384) are dropped entirely.
-//!      Partial forwarding is strictly forbidden.
-//!    - Zero-length UDP datagrams (payload.len == 0) are valid UDP and MUST NOT be treated as EOF.
-//!
-//! 4. Queueing, WouldBlock, and Short-Send Policy:
-//!    - No intermediate application-level queuing: datagrams are connectionless messages.
-//!    - Drop-tail on WouldBlock: if sendto/sendmsg returns EWOULDBLOCK / EAGAIN, packet is dropped immediately.
-//!    - Drop-tail on buffer pool exhaustion: incoming datagrams dropped at read boundary.
-//!    - Short-send: partial sends are treated as drops; no stream-style re-queuing or partial buffering.
-//!
-//! 5. Client Endpoint Pinning:
-//!    - The dedicated inbound socket selects the association; client IP/port alone must not select it.
-//!    - Expected client IP is derived strictly from TCP peer IPv4.
-//!    - Non-zero port in request pins immediately; port 0 pins on first valid datagram.
-//!    - Alien IPs, non-pinned ports, malformed headers, and non-zero FRAG dropped without updating deadline.
-//!
-//! 6. Router Integration (Direct / Block):
-//!    - Evaluated synchronously without DNS or blocking syscalls.
-//!    - Block drops datagram silently without panics, without leaks, and WITHOUT terminating the association.
-//!
-//! 7. Response Filtering:
-//!    - Inbound responses on outbound socket matched against active target mappings.
-//!    - Unsolicited or mismatched responses dropped immediately to prevent reflection/spoofing.
-//!    - Valid responses encapsulated via `socks5_udp.encode` and delivered to pinned client.
-//!
-//! 8. Harmonized Activity & Idle Deadline Policy:
-//!    - Valid client packet accepted by `processClientDatagram` updates `last_activity_ms`.
-//!    - Valid target response delivered by `onTargetReplyDelivered` updates `last_activity_ms`.
-//!    - In both event paths, `checkTimeout(now_ms)` is evaluated FIRST: if expired, association transitions
-//!      to closed with idle_timeout, packet is dropped, and `last_activity_ms` is preserved without change.
-//!    - Reactor poll loop clamps poll timeout to min(association.deadline) across all active associations.
+//! Pure state machine for a UDP association bound to a controlling TCP session.
+//! Receives monotonic `now_ms` without wall-clock or socket dependencies.
 
 const std = @import("std");
-const socks5 = @import("../protocol/socks5.zig");
+const address = @import("../core/address.zig");
 const socks5_udp = @import("../protocol/socks5_udp.zig");
-pub const TargetEndpoint = socks5.TargetEndpoint;
 
-/// Lifecycle state of a UDP association.
+pub const Endpoint = address.Endpoint;
+pub const Address = address.Address;
+
 pub const AssociationState = enum {
     active,
     closed,
 };
 
-/// Specific reason why the association was terminated.
 pub const CloseReason = enum {
     tcp_eof,
     tcp_reset,
@@ -88,13 +22,11 @@ pub const CloseReason = enum {
     idle_timeout,
 };
 
-/// Initialization error for UDP association requests.
 pub const AssociationInitError = error{
     UnsupportedAddressType,
     ClientIpMismatch,
 };
 
-/// Result of processing an incoming client UDP datagram.
 pub const ClientDatagramResult = union(enum) {
     ok: socks5_udp.UdpPacket,
     dropped_closed,
@@ -103,13 +35,11 @@ pub const ClientDatagramResult = union(enum) {
     dropped_malformed: socks5_udp.UdpCodecError,
 };
 
-/// Resolved client endpoint with pinned IPv4 and port.
 pub const ClientEndpoint = struct {
     ip: [4]u8,
     port: u16,
 };
 
-/// Pure SOCKS5 UDP association state machine.
 pub const UdpAssociation = struct {
     expected_client_ip: [4]u8,
     bound_port: ?u16,
@@ -122,17 +52,16 @@ pub const UdpAssociation = struct {
     relay_ip: [4]u8,
     relay_port: u16,
 
-    /// Initializes a new UDP association from a client's handshake request and TCP peer IP.
+    /// Initializes an association; `0.0.0.0` binds to `tcp_peer_ip`, nonzero port pins immediately.
     pub fn init(
         tcp_peer_ip: [4]u8,
-        req_endpoint: TargetEndpoint,
+        req_endpoint: Endpoint,
         relay_ip: [4]u8,
         relay_port: u16,
         now_ms: i64,
         idle_timeout_ms: i64,
     ) AssociationInitError!UdpAssociation {
-        // First IPv4 runtime policy: only IPv4 client endpoints supported
-        switch (req_endpoint.address) {
+        switch (req_endpoint.addr) {
             .ipv4 => |req_ip| {
                 const is_zero_ip = std.mem.eql(u8, &req_ip, &[_]u8{ 0, 0, 0, 0 });
                 const is_peer_ip = std.mem.eql(u8, &req_ip, &tcp_peer_ip);
@@ -157,19 +86,18 @@ pub const UdpAssociation = struct {
         };
     }
 
-    /// Returns true if the association is closed and cannot process further events.
     pub fn isClosed(self: *const UdpAssociation) bool {
         return self.state == .closed;
     }
 
-    /// Safely closes the association. Safe and idempotent on multiple invocations.
+    /// Idempotent close; preserves the first close reason.
     pub fn close(self: *UdpAssociation, reason: CloseReason) void {
         if (self.state == .closed) return;
         self.state = .closed;
         self.close_reason = reason;
     }
 
-    /// Inspects whether the idle deadline has expired. Closes the association if expired.
+    /// Closes the association if idle deadline has expired at `now_ms`.
     pub fn checkTimeout(self: *UdpAssociation, now_ms: i64) bool {
         if (self.state == .closed) return false;
         if (now_ms - self.last_activity_ms >= self.idle_timeout_ms) {
@@ -179,12 +107,12 @@ pub const UdpAssociation = struct {
         return false;
     }
 
-    /// Notifies the association that the controlling TCP connection closed.
     pub fn onTcpClose(self: *UdpAssociation, reason: CloseReason) void {
         self.close(reason);
     }
 
-    /// Processes an incoming datagram from a client UDP socket.
+    /// Validates source, parses SOCKS5 UDP header, lazily pins port 0, and updates activity.
+    /// Malformed packets or fragments never pin the port or renew the idle deadline.
     pub fn processClientDatagram(
         self: *UdpAssociation,
         src_ip: [4]u8,
@@ -192,28 +120,16 @@ pub const UdpAssociation = struct {
         raw_bytes: []const u8,
         now_ms: i64,
     ) ClientDatagramResult {
-        // 1. Inactive or closed associations discard all packets
         if (self.state == .closed) return .dropped_closed;
+        if (self.checkTimeout(now_ms)) return .dropped_closed;
 
-        // 2. Check idle deadline expiration at current timestamp
-        if (self.checkTimeout(now_ms)) {
-            return .dropped_closed;
-        }
-
-        // 3. Client IP must strictly match expected TCP peer IP
         if (!std.mem.eql(u8, &src_ip, &self.expected_client_ip)) {
             return .dropped_source_mismatch;
         }
-
-        // 4. If client port is already pinned, source port must match
-        if (self.is_bound) {
-            if (src_port != self.bound_port.?) {
-                return .dropped_source_mismatch;
-            }
+        if (self.is_bound and src_port != self.bound_port.?) {
+            return .dropped_source_mismatch;
         }
 
-        // 5. Parse and validate SOCKS5 UDP datagram header.
-        // Malformed packets or fragments do NOT bind the port and do NOT renew the idle deadline.
         const parsed = socks5_udp.parse(raw_bytes) catch |err| {
             return .{ .dropped_malformed = err };
         };
@@ -223,7 +139,6 @@ pub const UdpAssociation = struct {
                 return .{ .dropped_fragment = frag };
             },
             .packet => |pkt| {
-                // 6. Valid datagram pins client port if unbound and updates activity timestamp
                 if (!self.is_bound) {
                     self.bound_port = src_port;
                     self.is_bound = true;
@@ -234,7 +149,6 @@ pub const UdpAssociation = struct {
         }
     }
 
-    /// Returns the active pinned client endpoint if bound, or null otherwise.
     pub fn getClientEndpoint(self: *const UdpAssociation) ?ClientEndpoint {
         if (self.state == .closed or !self.is_bound) return null;
         return .{
@@ -243,9 +157,7 @@ pub const UdpAssociation = struct {
         };
     }
 
-    /// Updates activity timestamp when a response from a target is successfully forwarded back to client.
-    /// Strictly verifies deadline expiration: if expired at now_ms, closes association with idle_timeout
-    /// and preserves previous last_activity_ms.
+    /// Updates activity timestamp on target reply, or closes if already expired at `now_ms`.
     pub fn onTargetReplyDelivered(self: *UdpAssociation, now_ms: i64) void {
         if (self.state == .closed) return;
         if (self.checkTimeout(now_ms)) return;
@@ -253,13 +165,13 @@ pub const UdpAssociation = struct {
     }
 };
 
-// ============================================================================
-// Comprehensive Unit Tests
-// ============================================================================
+fn epIpv4(ip: [4]u8, port: u16) Endpoint {
+    return .{ .addr = .{ .ipv4 = ip }, .port = port };
+}
 
 test "udp_association: alien client IP in request rejected" {
     const tcp_peer = [_]u8{ 192, 168, 1, 50 };
-    const alien_req = TargetEndpoint.initIpv4([_]u8{ 10, 0, 0, 1 }, 1234);
+    const alien_req = epIpv4(.{ 10, 0, 0, 1 }, 1234);
 
     const res = UdpAssociation.init(tcp_peer, alien_req, [_]u8{ 127, 0, 0, 1 }, 9000, 1000, 30_000);
     try std.testing.expectError(error.ClientIpMismatch, res);
@@ -267,7 +179,7 @@ test "udp_association: alien client IP in request rejected" {
 
 test "udp_association: zero client IP in request binds to TCP peer" {
     const tcp_peer = [_]u8{ 192, 168, 1, 50 };
-    const zero_req = TargetEndpoint.initIpv4([_]u8{ 0, 0, 0, 0 }, 1234);
+    const zero_req = epIpv4(.{ 0, 0, 0, 0 }, 1234);
 
     var assoc = try UdpAssociation.init(tcp_peer, zero_req, [_]u8{ 127, 0, 0, 1 }, 9000, 1000, 30_000);
     try std.testing.expectEqual(tcp_peer, assoc.expected_client_ip);
@@ -278,7 +190,10 @@ test "udp_association: zero client IP in request binds to TCP peer" {
 
 test "udp_association: non-IPv4 request address rejected" {
     const tcp_peer = [_]u8{ 127, 0, 0, 1 };
-    const domain_req = try TargetEndpoint.initDomain("example.com", 53);
+    const domain_req: Endpoint = .{
+        .addr = .{ .domain = try address.DomainName.init("example.com") },
+        .port = 53,
+    };
 
     const res = UdpAssociation.init(tcp_peer, domain_req, [_]u8{ 127, 0, 0, 1 }, 9000, 1000, 30_000);
     try std.testing.expectError(error.UnsupportedAddressType, res);
@@ -286,14 +201,13 @@ test "udp_association: non-IPv4 request address rejected" {
 
 test "udp_association: nonzero requested port is pinned immediately" {
     const tcp_peer = [_]u8{ 127, 0, 0, 1 };
-    const req = TargetEndpoint.initIpv4(tcp_peer, 5555);
+    const req = epIpv4(tcp_peer, 5555);
 
     var assoc = try UdpAssociation.init(tcp_peer, req, [_]u8{ 127, 0, 0, 1 }, 9000, 1000, 30_000);
     try std.testing.expect(assoc.is_bound);
     try std.testing.expectEqual(@as(?u16, 5555), assoc.bound_port);
 
-    // Build valid SOCKS5 UDP datagram targeting 8.8.8.8:53
-    const target_ep = TargetEndpoint.initIpv4([_]u8{ 8, 8, 8, 8 }, 53);
+    const target_ep = epIpv4(.{ 8, 8, 8, 8 }, 53);
     var wire: [64]u8 = undefined;
     const wire_len = try socks5_udp.encode(target_ep, "DNS", 0, &wire);
 
@@ -317,13 +231,13 @@ test "udp_association: nonzero requested port is pinned immediately" {
 
 test "udp_association: zero port lazy pinning on first valid packet" {
     const tcp_peer = [_]u8{ 192, 168, 1, 10 };
-    const req = TargetEndpoint.initIpv4([_]u8{ 0, 0, 0, 0 }, 0); // port 0
+    const req = epIpv4(.{ 0, 0, 0, 0 }, 0);
 
     var assoc = try UdpAssociation.init(tcp_peer, req, [_]u8{ 127, 0, 0, 1 }, 9000, 1000, 30_000);
     try std.testing.expect(!assoc.is_bound);
     try std.testing.expectEqual(@as(?u16, null), assoc.bound_port);
 
-    const target_ep = TargetEndpoint.initIpv4([_]u8{ 1, 1, 1, 1 }, 53);
+    const target_ep = epIpv4(.{ 1, 1, 1, 1 }, 53);
     var valid_wire: [64]u8 = undefined;
     const valid_len = try socks5_udp.encode(target_ep, "QUERY", 0, &valid_wire);
 
@@ -374,7 +288,7 @@ test "udp_association: zero port lazy pinning on first valid packet" {
 
 test "udp_association: idle timeout deadline boundaries" {
     const tcp_peer = [_]u8{ 127, 0, 0, 1 };
-    const req = TargetEndpoint.initIpv4(tcp_peer, 5000);
+    const req = epIpv4(tcp_peer, 5000);
     const timeout_ms = 30_000;
     var assoc = try UdpAssociation.init(tcp_peer, req, [_]u8{ 127, 0, 0, 1 }, 9000, 1000, timeout_ms);
 
@@ -393,7 +307,7 @@ test "udp_association: idle timeout deadline boundaries" {
 
 test "udp_association: TCP EOF, reset, and idempotent close" {
     const tcp_peer = [_]u8{ 127, 0, 0, 1 };
-    const req = TargetEndpoint.initIpv4(tcp_peer, 5000);
+    const req = epIpv4(tcp_peer, 5000);
     var assoc = try UdpAssociation.init(tcp_peer, req, [_]u8{ 127, 0, 0, 1 }, 9000, 1000, 30_000);
 
     // TCP EOF closes association
@@ -408,24 +322,23 @@ test "udp_association: TCP EOF, reset, and idempotent close" {
 
 test "udp_association: closed association cannot be revived by subsequent events" {
     const tcp_peer = [_]u8{ 127, 0, 0, 1 };
-    const req = TargetEndpoint.initIpv4(tcp_peer, 5000);
+    const req = epIpv4(tcp_peer, 5000);
     var assoc = try UdpAssociation.init(tcp_peer, req, [_]u8{ 127, 0, 0, 1 }, 9000, 1000, 30_000);
     assoc.close(.cancelled);
 
-    const target_ep = TargetEndpoint.initIpv4([_]u8{ 8, 8, 8, 8 }, 53);
+    const target_ep = epIpv4(.{ 8, 8, 8, 8 }, 53);
     var wire: [64]u8 = undefined;
     const wire_len = try socks5_udp.encode(target_ep, "TEST", 0, &wire);
 
-    // Packets received after close are dropped
     const r = assoc.processClientDatagram(tcp_peer, 5000, wire[0..wire_len], 2000);
     try std.testing.expectEqual(ClientDatagramResult.dropped_closed, r);
     try std.testing.expect(assoc.isClosed());
     try std.testing.expectEqual(@as(?ClientEndpoint, null), assoc.getClientEndpoint());
 }
 
-test "udp_association: onTargetReplyDelivered deadline boundaries (M1B1-01 regression)" {
+test "udp_association: onTargetReplyDelivered deadline boundaries" {
     const tcp_peer = [_]u8{ 127, 0, 0, 1 };
-    const req = TargetEndpoint.initIpv4(tcp_peer, 5000);
+    const req = epIpv4(tcp_peer, 5000);
 
     // 1. Exactly at deadline: must not revive expired association!
     var a1 = try UdpAssociation.init(tcp_peer, req, [_]u8{ 127, 0, 0, 1 }, 9000, 1000, 100);
@@ -459,9 +372,9 @@ test "udp_association: onTargetReplyDelivered deadline boundaries (M1B1-01 regre
     try std.testing.expectEqual(@as(i64, 1000), a4.last_activity_ms);
 }
 
-test "udp_association: review probe - every fragment number leaves endpoint and activity unchanged" {
+test "udp_association: every fragment number leaves endpoint and activity unchanged" {
     const tcp_peer = [_]u8{ 127, 0, 0, 1 };
-    var a = try UdpAssociation.init(tcp_peer, TargetEndpoint.initIpv4(tcp_peer, 0), tcp_peer, 9000, 0, 1000);
+    var a = try UdpAssociation.init(tcp_peer, epIpv4(tcp_peer, 0), tcp_peer, 9000, 0, 1000);
     var wire = [_]u8{ 0, 0, 1, 1, 1, 2, 3, 4, 0, 53 };
     for (1..256) |fragment| {
         wire[2] = @intCast(fragment);

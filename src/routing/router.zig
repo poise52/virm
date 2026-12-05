@@ -10,21 +10,27 @@
 //! or network operations.
 
 const std = @import("std");
-const socks5 = @import("../protocol/socks5.zig");
+const address = @import("../core/address.zig");
 
-pub const TargetEndpoint = socks5.TargetEndpoint;
-pub const TargetAddress = socks5.TargetAddress;
+pub const Endpoint = address.Endpoint;
+pub const Address = address.Address;
 
-/// Action determining outbound routing policy.
 pub const OutboundAction = enum {
     direct,
     block,
 };
 
-/// IPv4 Classless Inter-Domain Routing (CIDR) matcher.
+fn splitCidr(text: []const u8) !struct { ip: []const u8, mask: ?[]const u8 } {
+    var it = std.mem.splitScalar(u8, text, '/');
+    const ip_str = it.next() orelse return error.InvalidCidrFormat;
+    const mask_str = it.next();
+    if (it.next() != null) return error.InvalidCidrFormat;
+    return .{ .ip = ip_str, .mask = mask_str };
+}
+
 pub const Ipv4Cidr = struct {
     prefix: [4]u8,
-    prefix_len: u6, // 0..32
+    prefix_len: u6,
 
     pub fn init(prefix: [4]u8, prefix_len: u6) !Ipv4Cidr {
         if (prefix_len > 32) return error.InvalidPrefixLength;
@@ -34,23 +40,16 @@ pub const Ipv4Cidr = struct {
         };
     }
 
-    /// Parses an IPv4 CIDR string in the format "A.B.C.D/M" or "A.B.C.D" (assumes /32).
+    /// Parses "A.B.C.D/M" or "A.B.C.D" (assumes /32).
     pub fn parse(text: []const u8) !Ipv4Cidr {
-        var it = std.mem.splitScalar(u8, text, '/');
-        const ip_str = it.next() orelse return error.InvalidCidrFormat;
-        const mask_str = it.next();
+        const parts = try splitCidr(text);
+        const addr = Address.parseIp(parts.ip) catch return error.InvalidIpFormat;
+        const ip = switch (addr) {
+            .ipv4 => |v4| v4,
+            else => return error.InvalidIpFormat,
+        };
 
-        if (it.next() != null) return error.InvalidCidrFormat;
-
-        var ip: [4]u8 = undefined;
-        var octet_it = std.mem.splitScalar(u8, ip_str, '.');
-        for (0..4) |idx| {
-            const part = octet_it.next() orelse return error.InvalidIpFormat;
-            ip[idx] = try std.fmt.parseInt(u8, part, 10);
-        }
-        if (octet_it.next() != null) return error.InvalidIpFormat;
-
-        const prefix_len: u6 = if (mask_str) |m| blk: {
+        const prefix_len: u6 = if (parts.mask) |m| blk: {
             const val = try std.fmt.parseInt(u6, m, 10);
             if (val > 32) return error.InvalidPrefixLength;
             break :blk val;
@@ -72,10 +71,9 @@ pub const Ipv4Cidr = struct {
     }
 };
 
-/// IPv6 Classless Inter-Domain Routing (CIDR) matcher.
 pub const Ipv6Cidr = struct {
     prefix: [16]u8,
-    prefix_len: u8, // 0..128
+    prefix_len: u8,
 
     pub fn init(prefix: [16]u8, prefix_len: u8) !Ipv6Cidr {
         if (prefix_len > 128) return error.InvalidPrefixLength;
@@ -83,6 +81,24 @@ pub const Ipv6Cidr = struct {
             .prefix = prefix,
             .prefix_len = prefix_len,
         };
+    }
+
+    /// Parses "<ipv6>/M" or "<ipv6>" (assumes /128).
+    pub fn parse(text: []const u8) !Ipv6Cidr {
+        const parts = try splitCidr(text);
+        const addr = Address.parseIp(parts.ip) catch return error.InvalidIpFormat;
+        const ip = switch (addr) {
+            .ipv6 => |v6| v6,
+            else => return error.InvalidIpFormat,
+        };
+
+        const prefix_len: u8 = if (parts.mask) |m| blk: {
+            const val = try std.fmt.parseInt(u8, m, 10);
+            if (val > 128) return error.InvalidPrefixLength;
+            break :blk val;
+        } else 128;
+
+        return init(ip, prefix_len);
     }
 
     pub fn matches(self: Ipv6Cidr, ip: [16]u8) bool {
@@ -131,10 +147,8 @@ pub const Rule = struct {
     port: ?u16 = null,
     port_range: ?struct { min: u16, max: u16 } = null,
 
-    /// Evaluates if the rule matches the given target endpoint.
-    /// All specified conditions in this rule are combined via logical AND.
-    pub fn matches(self: Rule, target: TargetEndpoint) bool {
-        // Port matching
+    /// Evaluates if the rule matches `target`. All specified conditions are combined via AND.
+    pub fn matches(self: Rule, target: Endpoint) bool {
         if (self.port) |p| {
             if (target.port != p) return false;
         }
@@ -142,15 +156,12 @@ pub const Rule = struct {
             if (target.port < r.min or target.port > r.max) return false;
         }
 
-        // Address matching
-        switch (target.address) {
+        switch (target.addr) {
             .domain => |d| {
                 const domain_str = d.slice();
-                // Domain cannot match IP CIDR without DNS resolution
                 if (self.ipv4_cidr != null or self.ipv6_cidr != null) {
                     return false;
                 }
-
                 if (self.exact_domain) |ed| {
                     if (!std.ascii.eqlIgnoreCase(domain_str, ed)) return false;
                 }
@@ -159,7 +170,6 @@ pub const Rule = struct {
                 }
             },
             .ipv4 => |ip| {
-                // IPv4 cannot match domain rules or IPv6 rules
                 if (self.exact_domain != null or self.domain_suffix != null or self.ipv6_cidr != null) {
                     return false;
                 }
@@ -168,7 +178,6 @@ pub const Rule = struct {
                 }
             },
             .ipv6 => |ip| {
-                // IPv6 cannot match domain rules or IPv4 rules
                 if (self.exact_domain != null or self.domain_suffix != null or self.ipv4_cidr != null) {
                     return false;
                 }
@@ -219,11 +228,14 @@ pub const Router = struct {
         self.owned_rules = null;
     }
 
-    /// Sets owned rules by copying the rule slice and any string literals into the router's arena.
+    /// Replaces owned rules atomically using a fresh arena; preserves prior rules on OOM.
     pub fn setRules(self: *Router, rules_slice: []const Rule) !void {
         if (self.arena == null) return error.NotAllocatedRouter;
-        const arena_ptr = &self.arena.?;
-        const arena_alloc = arena_ptr.allocator();
+        const child_alloc = self.arena.?.child_allocator;
+
+        var new_arena = std.heap.ArenaAllocator.init(child_alloc);
+        errdefer new_arena.deinit();
+        const arena_alloc = new_arena.allocator();
 
         const copy = try arena_alloc.alloc(Rule, rules_slice.len);
         for (rules_slice, 0..) |r, i| {
@@ -236,15 +248,18 @@ pub const Router = struct {
             }
             copy[i] = r_copy;
         }
+
+        self.arena.?.deinit();
+        self.arena = new_arena;
         self.owned_rules = copy;
         self.rules = copy;
     }
 
     /// Evaluates target endpoint against rules in order.
-    /// The first matching rule determines the outbound action; otherwise returns default_outbound.
-    pub fn route(self: Router, endpoint: TargetEndpoint) OutboundAction {
+    pub fn route(self: Router, endpoint: anytype) OutboundAction {
+        const ep: Endpoint = if (@TypeOf(endpoint) == Endpoint) endpoint else endpoint.toEndpoint();
         for (self.rules) |rule| {
-            if (rule.matches(endpoint)) {
+            if (rule.matches(ep)) {
                 return rule.action;
             }
         }
@@ -252,9 +267,13 @@ pub const Router = struct {
     }
 };
 
-// ============================================================================
-// Unit Tests
-// ============================================================================
+fn epIpv4(ip: [4]u8, port: u16) Endpoint {
+    return .{ .addr = .{ .ipv4 = ip }, .port = port };
+}
+
+fn epDomain(name: []const u8, port: u16) !Endpoint {
+    return .{ .addr = .{ .domain = try address.DomainName.init(name) }, .port = port };
+}
 
 test "router: domain suffix label boundary matching" {
     // Exact domain
@@ -291,20 +310,17 @@ test "router: IPv4 CIDR matching" {
 }
 
 test "router: IPv6 CIDR matching" {
-    var prefix: [16]u8 = @splat(0);
-    prefix[0] = 0x20;
-    prefix[1] = 0x01;
-    prefix[2] = 0x0D;
-    prefix[3] = 0xB8;
-    const cidr = try Ipv6Cidr.init(prefix, 32);
+    const cidr = try Ipv6Cidr.parse("2001:db8::/32");
 
-    var matching_ip = prefix;
-    matching_ip[15] = 1;
+    const matching_ip = (try Address.parseIp("2001:db8::1")).ipv6;
     try std.testing.expect(cidr.matches(matching_ip));
 
-    var non_matching_ip = prefix;
-    non_matching_ip[1] = 0x02;
+    const non_matching_ip = (try Address.parseIp("2002:db8::1")).ipv6;
     try std.testing.expect(!cidr.matches(non_matching_ip));
+
+    const host_cidr = try Ipv6Cidr.parse("::1");
+    try std.testing.expect(host_cidr.matches((try Address.parseIp("::1")).ipv6));
+    try std.testing.expect(!host_cidr.matches((try Address.parseIp("::2")).ipv6));
 }
 
 test "router: first matching rule determines outbound" {
@@ -335,24 +351,19 @@ test "router: first matching rule determines outbound" {
 
     const router = Router.initStatic(&rules, .direct);
 
-    // Rule 1 matches first
-    const ep1 = try TargetEndpoint.initDomain("block.internal.net", 443);
+    const ep1 = try epDomain("block.internal.net", 443);
     try std.testing.expectEqual(OutboundAction.block, router.route(ep1));
 
-    // Rule 2 matches
-    const ep2 = try TargetEndpoint.initDomain("api.internal.net", 443);
+    const ep2 = try epDomain("api.internal.net", 443);
     try std.testing.expectEqual(OutboundAction.direct, router.route(ep2));
 
-    // Rule 3 matches (port 80 != 443)
-    const ep3 = try TargetEndpoint.initDomain("api.internal.net", 80);
+    const ep3 = try epDomain("api.internal.net", 80);
     try std.testing.expectEqual(OutboundAction.block, router.route(ep3));
 
-    // Rule 4 matches
-    const ep4 = TargetEndpoint.initIpv4([_]u8{ 127, 0, 0, 1 }, 8080);
+    const ep4 = epIpv4(.{ 127, 0, 0, 1 }, 8080);
     try std.testing.expectEqual(OutboundAction.direct, router.route(ep4));
 
-    // Default outbound (.direct) for unmatched endpoint
-    const ep_default = TargetEndpoint.initIpv4([_]u8{ 8, 8, 8, 8 }, 53);
+    const ep_default = epIpv4(.{ 8, 8, 8, 8 }, 53);
     try std.testing.expectEqual(OutboundAction.direct, router.route(ep_default));
 }
 
@@ -366,35 +377,31 @@ test "router: AND conjunction of rule conditions" {
     };
     const router = Router.initStatic(&rules, .direct);
 
-    // Matches both domain suffix AND port 80 -> block
-    const ep_blocked = try TargetEndpoint.initDomain("track.adserver.com", 80);
+    const ep_blocked = try epDomain("track.adserver.com", 80);
     try std.testing.expectEqual(OutboundAction.block, router.route(ep_blocked));
 
-    // Same domain but port 443 -> does NOT match rule, falls back to default (.direct)
-    const ep_allowed = try TargetEndpoint.initDomain("track.adserver.com", 443);
+    const ep_allowed = try epDomain("track.adserver.com", 443);
     try std.testing.expectEqual(OutboundAction.direct, router.route(ep_allowed));
 }
 
-test "router: owned rules arena lifecycle" {
+test "router: owned rules arena reload replaces previous allocations" {
     var router = Router.init(std.testing.allocator, .block);
     defer router.deinit();
 
-    const rules = [_]Rule{
-        .{
-            .action = .direct,
-            .exact_domain = "allowed.com",
-        },
-    };
-    try router.setRules(&rules);
+    try router.setRules(&.{
+        .{ .action = .direct, .exact_domain = "allowed.com" },
+    });
+    try std.testing.expectEqual(OutboundAction.direct, router.route(try epDomain("allowed.com", 443)));
+    try std.testing.expectEqual(OutboundAction.block, router.route(try epDomain("denied.com", 443)));
 
-    const ep = try TargetEndpoint.initDomain("allowed.com", 443);
-    try std.testing.expectEqual(OutboundAction.direct, router.route(ep));
-
-    const ep_unmatched = try TargetEndpoint.initDomain("denied.com", 443);
-    try std.testing.expectEqual(OutboundAction.block, router.route(ep_unmatched));
+    try router.setRules(&.{
+        .{ .action = .direct, .domain_suffix = "reloaded.org", .port = 443 },
+    });
+    try std.testing.expectEqual(OutboundAction.block, router.route(try epDomain("allowed.com", 443)));
+    try std.testing.expectEqual(OutboundAction.direct, router.route(try epDomain("api.reloaded.org", 443)));
 }
 
-test "review: owned router allocation failures clean up" {
+test "router: owned router reload allocation failures clean up and preserve prior rules" {
     const routerOOM = struct {
         fn run(allocator: std.mem.Allocator) !void {
             var router = Router.init(allocator, .block);
@@ -405,7 +412,14 @@ test "review: owned router allocation failures clean up" {
                 .domain_suffix = "example.com",
                 .port = 443,
             }});
-            try std.testing.expectEqual(OutboundAction.direct, router.route(try TargetEndpoint.initDomain("example.com", 443)));
+            try std.testing.expectEqual(OutboundAction.direct, router.route(try epDomain("example.com", 443)));
+
+            try router.setRules(&.{
+                .{ .action = .direct, .exact_domain = "next.example.org", .port = 8443 },
+                .{ .action = .block, .domain_suffix = "ads.example.org" },
+            });
+            try std.testing.expectEqual(OutboundAction.direct, router.route(try epDomain("next.example.org", 8443)));
+            try std.testing.expectEqual(OutboundAction.block, router.route(try epDomain("example.com", 443)));
         }
     }.run;
     try std.testing.checkAllAllocationFailures(std.testing.allocator, routerOOM, .{});
