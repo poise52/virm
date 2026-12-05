@@ -6,13 +6,19 @@ pub const platform = struct {
 
 pub const core = struct {
     pub const address = @import("core/address.zig");
+    pub const capability = @import("core/capability.zig");
     pub const config = @import("core/config.zig");
+};
+
+pub const dns = struct {
+    pub const resolver = @import("dns/resolver.zig");
 };
 
 pub const runtime = @import("runtime/runtime.zig");
 
 pub const adapter = struct {
     pub const l4_tcp = @import("adapter/l4_tcp.zig");
+    pub const l4_udp = @import("adapter/l4_udp.zig");
     pub const socks5 = @import("adapter/socks5.zig");
 };
 
@@ -44,8 +50,11 @@ pub const TcpLifecycle = runtime.TcpLifecycle;
 pub const Worker = runtime.Worker;
 pub const WorkerType = runtime.WorkerType;
 pub const WorkerConfig = runtime.WorkerConfig;
+pub const DatagramPump = runtime.DatagramPump;
+pub const DnsResolver = dns.resolver.DnsResolver;
 
 pub const L4TcpServer = adapter.l4_tcp.L4TcpServer;
+pub const L4UdpServer = adapter.l4_udp.L4UdpServer;
 pub const Socks5Server = adapter.socks5.Socks5Server;
 
 pub const UdpAssociation = net.udp_association.UdpAssociation;
@@ -67,10 +76,14 @@ test {
     std.testing.refAllDecls(platform.sys);
     std.testing.refAllDecls(core);
     std.testing.refAllDecls(core.address);
+    std.testing.refAllDecls(core.capability);
     std.testing.refAllDecls(core.config);
+    std.testing.refAllDecls(dns);
+    std.testing.refAllDecls(dns.resolver);
     std.testing.refAllDecls(runtime);
     std.testing.refAllDecls(adapter);
     std.testing.refAllDecls(adapter.l4_tcp);
+    std.testing.refAllDecls(adapter.l4_udp);
     std.testing.refAllDecls(adapter.socks5);
     std.testing.refAllDecls(net);
     std.testing.refAllDecls(net.udp_association);

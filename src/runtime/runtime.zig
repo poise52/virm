@@ -8,6 +8,7 @@ pub const session_table = @import("session_table.zig");
 pub const deadline = @import("deadline.zig");
 pub const tcp_lifecycle = @import("tcp_lifecycle.zig");
 pub const duplex_pump = @import("duplex_pump.zig");
+pub const datagram_pump = @import("datagram_pump.zig");
 pub const worker = @import("worker.zig");
 
 pub const Poller = poller.Poller;
@@ -31,6 +32,8 @@ pub const StreamState = tcp_lifecycle.StreamState;
 pub const Worker = worker.Worker;
 pub const WorkerType = worker.WorkerType;
 pub const WorkerConfig = worker.WorkerConfig;
+pub const DatagramPump = datagram_pump.DatagramPump;
+pub const DatagramPumpType = datagram_pump.DatagramPumpType;
 
 test {
     std.testing.refAllDecls(@This());
@@ -42,5 +45,6 @@ test {
     std.testing.refAllDecls(deadline);
     std.testing.refAllDecls(tcp_lifecycle);
     std.testing.refAllDecls(duplex_pump);
+    std.testing.refAllDecls(datagram_pump);
     std.testing.refAllDecls(worker);
 }

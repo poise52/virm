@@ -139,7 +139,11 @@ pub fn WorkerType(comptime Sys: type) type {
 
         pub fn stepWithHandler(self: *Self, max_wait_ms: ?i64, handler: anytype) !usize {
             const now_ms = Sys.monotonicMs();
-            const eff_timeout = self.computeTimeoutMs(now_ms, max_wait_ms);
+            const aux_dl: ?i64 = if (comptime handlerDecl(@TypeOf(handler), "nextAuxDeadlineMs"))
+                handler.nextAuxDeadlineMs()
+            else
+                null;
+            const eff_timeout = self.computeTimeoutMsWithAux(now_ms, max_wait_ms, aux_dl);
 
             var events: [128]ReadyEvent = undefined;
             const n = try self.poller.poll(&events, eff_timeout);
@@ -151,6 +155,9 @@ pub fn WorkerType(comptime Sys: type) type {
 
             self.drainWaitQueue(post_ms);
             self.processExpiredDeadlines(post_ms);
+            if (comptime handlerDecl(@TypeOf(handler), "onTick")) {
+                handler.onTick(self, post_ms);
+            }
             return n;
         }
 
@@ -338,6 +345,13 @@ pub fn WorkerType(comptime Sys: type) type {
                 if (ev.fd) |f| if (f != self.listener_fd) return;
                 if (ev.token.gen != self.listener_gen) return;
                 self.acceptLoop(now_ms, handler);
+                return;
+            }
+
+            if (ev.token.kind == .udp_assoc) {
+                if (comptime handlerDecl(@TypeOf(handler), "onAuxEvent")) {
+                    handler.onAuxEvent(self, ev, now_ms);
+                }
                 return;
             }
 
@@ -550,12 +564,20 @@ pub fn WorkerType(comptime Sys: type) type {
         }
 
         fn computeTimeoutMs(self: *const Self, now_ms: i64, max_wait_ms: ?i64) ?i64 {
+            return self.computeTimeoutMsWithAux(now_ms, max_wait_ms, null);
+        }
+
+        fn computeTimeoutMsWithAux(self: *const Self, now_ms: i64, max_wait_ms: ?i64, aux_dl: ?i64) ?i64 {
             var earliest: ?i64 = null;
             if (self.deadlines.nextDeadlineMs()) |dl| {
                 earliest = @max(@as(i64, 0), dl - now_ms);
             }
             if (self.wait_queue.nextDeadlineMs()) |wq_dl| {
                 const rem = @max(@as(i64, 0), wq_dl - now_ms);
+                earliest = if (earliest) |e| @min(e, rem) else rem;
+            }
+            if (aux_dl) |adl| {
+                const rem = @max(@as(i64, 0), adl - now_ms);
                 earliest = if (earliest) |e| @min(e, rem) else rem;
             }
             if (max_wait_ms) |m| {

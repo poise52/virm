@@ -2,6 +2,8 @@ const std = @import("std");
 
 pub const test_net = @import("test_net.zig");
 pub const io_gates_test = @import("io_gates_test.zig");
+pub const dns_test = @import("dns_test.zig");
+pub const udp_test = @import("udp_test.zig");
 pub const socks5_test = @import("socks5_test.zig");
 pub const l4_tcp_test = @import("l4_tcp_test.zig");
 
@@ -9,6 +11,8 @@ test {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(test_net);
     std.testing.refAllDecls(io_gates_test);
+    std.testing.refAllDecls(dns_test);
+    std.testing.refAllDecls(udp_test);
     std.testing.refAllDecls(socks5_test);
     std.testing.refAllDecls(l4_tcp_test);
 }

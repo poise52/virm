@@ -1,17 +1,26 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const virm = @import("virm");
 const sys = virm.sys;
+const address = virm.core.address;
+const config = virm.core.config;
+const capability = virm.core.capability;
+const dns_resolver = virm.dns.resolver;
 const Endpoint = virm.Endpoint;
 const MemoryProfile = virm.MemoryProfile;
 const RuntimeBudgets = virm.RuntimeBudgets;
 const Router = virm.Router;
+const Rule = virm.Rule;
 const OutboundAction = virm.OutboundAction;
 const Socks5Server = virm.Socks5Server;
 const L4TcpServer = virm.L4TcpServer;
+const L4UdpServer = virm.L4UdpServer;
+const DirectOptions = virm.adapter.l4_tcp.DirectOptions;
 
 const Mode = enum {
     socks5,
-    l4,
+    l4_tcp,
+    l4_udp,
 };
 
 fn nextArg(args: []const []const u8, idx: *usize, flag: []const u8) ![]const u8 {
@@ -28,9 +37,10 @@ fn printUsage() void {
         \\Usage: virm [options]
         \\
         \\Options:
+        \\  --config, -c <path.json>         Load engine configuration from JSON file
         \\  --listen, -l <ip:port>           Listener address and port (default: 127.0.0.1:1080)
-        \\  --mode, -m <socks5|l4>           Proxy mode (default: socks5)
-        \\  --target, -t <ip:port>           Target endpoint for l4 mode
+        \\  --mode, -m <socks5|l4|l4_udp>    Proxy mode (default: socks5)
+        \\  --target, -t <ip:port>           Target endpoint for l4/l4_udp mode
         \\  --profile, -p <openwrt_tiny|server>  Memory budget profile (default: server)
         \\  --default, -d <direct|block>     Default router action (default: direct)
         \\  --help, -h                       Display this help message
@@ -38,10 +48,127 @@ fn printUsage() void {
     , .{});
 }
 
+fn parseDnsSockAddr(spec: []const u8) !sys.SockAddr {
+    if (address.Address.parseIp(spec)) |ip| {
+        return dns_resolver.sockAddrFromEndpoint(.{ .addr = ip, .port = dns_resolver.DEFAULT_PORT });
+    } else |_| {}
+    const ep = try Endpoint.parse(spec);
+    return dns_resolver.sockAddrFromEndpoint(ep);
+}
+
+fn actionForOutbound(cfg: config.EngineConfig, tag: []const u8) OutboundAction {
+    for (cfg.outbounds) |out| {
+        if (std.mem.eql(u8, out.tag, tag)) {
+            return if (out.protocol == .block) .block else .direct;
+        }
+    }
+    return if (std.mem.eql(u8, tag, "block")) .block else .direct;
+}
+
+fn buildRouter(arena: std.mem.Allocator, cfg: config.EngineConfig) !Router {
+    const default_act = actionForOutbound(cfg, cfg.default_outbound);
+    if (cfg.routes.len == 0) return Router.initStatic(&.{}, default_act);
+
+    const rules = try arena.alloc(Rule, cfg.routes.len);
+    for (cfg.routes, 0..) |r, i| {
+        rules[i] = .{
+            .action = actionForOutbound(cfg, r.outbound),
+            .exact_domain = r.exact_domain,
+            .domain_suffix = r.domain_suffix,
+            .ipv4_cidr = if (r.ipv4_cidr) |c| try virm.Ipv4Cidr.parse(c) else null,
+            .ipv6_cidr = if (r.ipv6_cidr) |c| try virm.Ipv6Cidr.parse(c) else null,
+            .port = r.port,
+            .port_range = if (r.port_range) |pr| .{ .min = pr.min, .max = pr.max } else null,
+        };
+    }
+    return Router.initStatic(rules, default_act);
+}
+
+fn runSocks5(
+    runtime_alloc: std.mem.Allocator,
+    listen_str: []const u8,
+    listen_info: anytype,
+    router: Router,
+    cfg: virm.WorkerConfig,
+    opts: virm.adapter.socks5.Socks5Options,
+) !void {
+    const listener_fd = try sys.createNonBlockingTcpSocket(listen_info.family);
+    defer sys.closeSocket(listener_fd);
+    try sys.setReuseAddress(listener_fd);
+    try sys.bindSocket(listener_fd, listen_info.sa.asSockAddr(), listen_info.sa.len);
+    try sys.listenSocket(listener_fd, 128);
+
+    var server = try Socks5Server.initWithOptions(runtime_alloc, listener_fd, router, cfg, opts);
+    defer server.deinit();
+
+    std.debug.print("virm listening on {s} (mode=socks5, udp={}, profile={s})\n", .{
+        listen_str,
+        opts.udp_enabled,
+        @tagName(if (cfg.budgets.workers == 1) MemoryProfile.openwrt_tiny else MemoryProfile.server),
+    });
+
+    while (true) {
+        _ = server.step(500) catch |err| {
+            std.debug.print("Reactor step error: {s}\n", .{@errorName(err)});
+            break;
+        };
+    }
+}
+
+fn runL4Tcp(
+    runtime_alloc: std.mem.Allocator,
+    listen_str: []const u8,
+    listen_info: anytype,
+    target_str: []const u8,
+    target_ep: Endpoint,
+    cfg: virm.WorkerConfig,
+    direct_opts: DirectOptions,
+) !void {
+    const listener_fd = try sys.createNonBlockingTcpSocket(listen_info.family);
+    defer sys.closeSocket(listener_fd);
+    try sys.setReuseAddress(listener_fd);
+    try sys.bindSocket(listener_fd, listen_info.sa.asSockAddr(), listen_info.sa.len);
+    try sys.listenSocket(listener_fd, 128);
+
+    var server = try L4TcpServer.initWithOptions(runtime_alloc, listener_fd, target_ep, cfg, direct_opts);
+    defer server.deinit();
+
+    std.debug.print("virm listening on {s} -> {s} (mode=l4_tcp)\n", .{ listen_str, target_str });
+
+    while (true) {
+        _ = server.step(500) catch |err| {
+            std.debug.print("Reactor step error: {s}\n", .{@errorName(err)});
+            break;
+        };
+    }
+}
+
+fn runL4Udp(
+    runtime_alloc: std.mem.Allocator,
+    listen_str: []const u8,
+    listen_sa: sys.SockAddr,
+    target_str: []const u8,
+    target_ep: Endpoint,
+    cfg: virm.WorkerConfig,
+) !void {
+    var server = try L4UdpServer.init(runtime_alloc, listen_sa, target_ep, cfg);
+    defer server.deinit();
+
+    std.debug.print("virm listening on {s} -> {s} (mode=l4_udp)\n", .{ listen_str, target_str });
+
+    while (true) {
+        _ = server.step(500) catch |err| {
+            std.debug.print("Reactor step error: {s}\n", .{@errorName(err)});
+            break;
+        };
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const cli_arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(cli_arena);
 
+    var config_path: ?[]const u8 = null;
     var listen_str: []const u8 = "127.0.0.1:1080";
     var mode: Mode = .socks5;
     var target_str: ?[]const u8 = null;
@@ -51,16 +178,20 @@ pub fn main(init: std.process.Init) !void {
     var idx: usize = 1;
     while (idx < args.len) : (idx += 1) {
         const arg = args[idx];
-        if (std.mem.eql(u8, arg, "--listen") or std.mem.eql(u8, arg, "-l")) {
+        if (std.mem.eql(u8, arg, "--config") or std.mem.eql(u8, arg, "-c")) {
+            config_path = try nextArg(args, &idx, arg);
+        } else if (std.mem.eql(u8, arg, "--listen") or std.mem.eql(u8, arg, "-l")) {
             listen_str = try nextArg(args, &idx, arg);
         } else if (std.mem.eql(u8, arg, "--mode") or std.mem.eql(u8, arg, "-m")) {
             const val = try nextArg(args, &idx, arg);
             if (std.ascii.eqlIgnoreCase(val, "socks5")) {
                 mode = .socks5;
-            } else if (std.ascii.eqlIgnoreCase(val, "l4")) {
-                mode = .l4;
+            } else if (std.ascii.eqlIgnoreCase(val, "l4") or std.ascii.eqlIgnoreCase(val, "l4_tcp")) {
+                mode = .l4_tcp;
+            } else if (std.ascii.eqlIgnoreCase(val, "l4_udp")) {
+                mode = .l4_udp;
             } else {
-                std.debug.print("Error: invalid mode '{s}' (must be 'socks5' or 'l4')\n", .{val});
+                std.debug.print("Error: invalid mode '{s}' (must be 'socks5', 'l4', 'l4_tcp', or 'l4_udp')\n", .{val});
                 return error.InvalidArguments;
             }
         } else if (std.mem.eql(u8, arg, "--target") or std.mem.eql(u8, arg, "-t")) {
@@ -94,69 +225,102 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const listen_ep = try Endpoint.parse(listen_str);
-    const listen_info = virm.adapter.l4_tcp.endpointToSockAddr(listen_ep) orelse return error.InvalidAddress;
+    var gpa: if (builtin.mode == .debug) std.heap.DebugAllocator(.{}) else void =
+        if (builtin.mode == .debug) .init else {};
+    defer if (builtin.mode == .debug) {
+        _ = gpa.deinit();
+    };
+    const runtime_alloc: std.mem.Allocator = if (builtin.mode == .debug)
+        gpa.allocator()
+    else if (builtin.single_threaded)
+        std.heap.page_allocator
+    else
+        std.heap.smp_allocator;
 
-    var target_ep: ?Endpoint = null;
-    if (mode == .l4) {
-        const t_str = target_str orelse {
-            std.debug.print("Error: --target is required in l4 mode\n", .{});
-            return error.InvalidArguments;
+    if (config_path) |path| {
+        const json_bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, cli_arena, .limited(1024 * 1024));
+        const compiled_caps = capability.CompiledCapabilities.current();
+        const snap = config.loadFromJson(runtime_alloc, json_bytes, compiled_caps) catch |err| {
+            std.debug.print("Config error: {s}\n", .{@errorName(err)});
+            return err;
         };
-        const ep = try Endpoint.parse(t_str);
-        if (virm.adapter.l4_tcp.endpointToSockAddr(ep) == null) return error.InvalidAddress;
-        target_ep = ep;
+        defer snap.release();
+
+        if (snap.engine.inbounds.len == 0) {
+            std.debug.print("Config error: no inbounds configured\n", .{});
+            return error.InvalidConfig;
+        }
+
+        const inb = snap.engine.inbounds[0];
+        const listen_ep = try Endpoint.parse(inb.listen);
+        const listen_info = virm.adapter.l4_tcp.endpointToSockAddr(listen_ep) orelse return error.InvalidAddress;
+        const cfg = virm.WorkerConfig{ .budgets = snap.budgets };
+
+        var direct_opts: DirectOptions = .{};
+        var prefer_ipv6 = false;
+        for (snap.engine.outbounds) |out| {
+            if (std.mem.eql(u8, out.tag, snap.engine.default_outbound)) {
+                direct_opts = .{
+                    .routing_mark = out.routing_mark,
+                    .bind_interface = out.bind_interface,
+                };
+                prefer_ipv6 = out.prefer_ipv6;
+                break;
+            }
+        }
+
+        switch (inb.protocol) {
+            .socks5 => {
+                const router = try buildRouter(cli_arena, snap.engine);
+                const dns_cfg: ?dns_resolver.Config = if (snap.engine.dns.bootstrap_server != null or snap.engine.dns.user_server != null) .{
+                    .bootstrap_server = if (snap.engine.dns.bootstrap_server) |s| try parseDnsSockAddr(s) else null,
+                    .user_server = if (snap.engine.dns.user_server) |s| try parseDnsSockAddr(s) else null,
+                } else null;
+
+                try runSocks5(runtime_alloc, inb.listen, listen_info, router, cfg, .{
+                    .udp_enabled = inb.udp_enabled or inb.effectiveNetwork() == .tcp_udp,
+                    .dns_config = dns_cfg,
+                    .direct_opts = direct_opts,
+                    .prefer_ipv6 = prefer_ipv6,
+                });
+            },
+            .l4_tcp => {
+                const t_str = inb.target orelse return error.MissingTarget;
+                const target_ep = try Endpoint.parse(t_str);
+                try runL4Tcp(runtime_alloc, inb.listen, listen_info, t_str, target_ep, cfg, direct_opts);
+            },
+            .l4_udp => {
+                const t_str = inb.target orelse return error.MissingTarget;
+                const target_ep = try Endpoint.parse(t_str);
+                try runL4Udp(runtime_alloc, inb.listen, listen_info.sa, t_str, target_ep, cfg);
+            },
+            else => return capability.CapabilityError.UnsupportedProtocol,
+        }
+        return;
     }
 
-    var gpa: std.heap.DebugAllocator(.{}) = .init;
-    defer _ = gpa.deinit();
-    const runtime_alloc = gpa.allocator();
-
-    const listener_fd = try sys.createNonBlockingTcpSocket(listen_info.family);
-    defer sys.closeSocket(listener_fd);
-    try sys.setReuseAddress(listener_fd);
-    try sys.bindSocket(listener_fd, listen_info.sa.asSockAddr(), listen_info.sa.len);
-    try sys.listenSocket(listener_fd, 128);
-
+    const listen_ep = try Endpoint.parse(listen_str);
+    const listen_info = virm.adapter.l4_tcp.endpointToSockAddr(listen_ep) orelse return error.InvalidAddress;
     const cfg = virm.WorkerConfig{
         .budgets = RuntimeBudgets.fromProfile(profile),
     };
 
     switch (mode) {
         .socks5 => {
-            var router = Router.init(runtime_alloc, default_action);
-            defer router.deinit();
-            var server = try Socks5Server.init(runtime_alloc, listener_fd, router, cfg);
-            defer server.deinit();
-
-            std.debug.print("virm listening on {s} (mode=socks5, profile={s}, default={s})\n", .{
-                listen_str,
-                @tagName(profile),
-                @tagName(default_action),
-            });
-
-            while (true) {
-                _ = server.step(500) catch |err| {
-                    std.debug.print("Reactor step error: {s}\n", .{@errorName(err)});
-                    break;
-                };
-            }
+            const router = Router.initStatic(&.{}, default_action);
+            try runSocks5(runtime_alloc, listen_str, listen_info, router, cfg, .{ .udp_enabled = true });
         },
-        .l4 => {
-            var server = try L4TcpServer.init(runtime_alloc, listener_fd, target_ep.?, cfg);
-            defer server.deinit();
-
-            std.debug.print("virm listening on {s} -> {s} (mode=l4, profile={s})\n", .{
-                listen_str,
-                target_str.?,
-                @tagName(profile),
-            });
-
-            while (true) {
-                _ = server.step(500) catch |err| {
-                    std.debug.print("Reactor step error: {s}\n", .{@errorName(err)});
-                    break;
-                };
+        .l4_tcp, .l4_udp => {
+            const t_str = target_str orelse {
+                std.debug.print("Error: --target is required in {s} mode\n", .{@tagName(mode)});
+                return error.InvalidArguments;
+            };
+            const target_ep = try Endpoint.parse(t_str);
+            if (virm.adapter.l4_tcp.endpointToSockAddr(target_ep) == null) return error.InvalidAddress;
+            if (mode == .l4_tcp) {
+                try runL4Tcp(runtime_alloc, listen_str, listen_info, t_str, target_ep, cfg, .{});
+            } else {
+                try runL4Udp(runtime_alloc, listen_str, listen_info.sa, t_str, target_ep, cfg);
             }
         },
     }
