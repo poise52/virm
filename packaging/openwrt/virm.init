@@ -1,0 +1,36 @@
+#!/bin/sh /etc/rc.common
+
+USE_PROCD=1
+START=99
+STOP=10
+
+PROG=/usr/bin/virm
+CONF=/etc/virm/config.json
+SOCK_DIR=/var/run/virm
+SOCK="$SOCK_DIR/virm.sock"
+
+start_service() {
+	[ -f "$CONF" ] || return 1
+	mkdir -p "$SOCK_DIR"
+
+	procd_open_instance
+	procd_set_param command "$PROG" \
+		--profile openwrt_tiny \
+		--config "$CONF" \
+		--control-socket "$SOCK"
+	procd_set_param respawn ${respawn_threshold:-3600} ${respawn_timeout:-5} ${respawn_retry:-5}
+	procd_set_param limits nofile="4096 4096"
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param file "$CONF"
+	procd_close_instance
+}
+
+reload_service() {
+	stop
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger "virm"
+}
