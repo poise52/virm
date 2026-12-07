@@ -85,14 +85,14 @@ virm --xray-config /etc/xray/config.json --profile server
 
 ## Размеры статических бинарников (Linux musl, `ReleaseSmall`, stripped)
 
-> **Примечание:** Приведённые значения соответствуют базовому ядру до добавления транспортов `h2`/`grpc`/`xhttp`. В Wave 3 таблица будет обновлена точными размерами после их интеграции.
+Полная сборка со всеми 6 транспортами VLESS (`raw`, `httpupgrade`, `ws`, `h2`, `grpc`, `xhttp`), REALITY, Vision, SS-2022, SOCKS5, L4, Async DNS и UDS Control Plane:
 
 | Target | `-Dtls=mbedtls-static` | `-Dtls=none` (с REALITY + SS-2022) |
 | :--- | :---: | :---: |
-| `x86_64-linux-musl` | 1,089 KiB | 797 KiB |
-| `aarch64-linux-musl` | 1,025 KiB | 744 KiB |
-| `arm-linux-musleabihf` | 1,274 KiB | 1,127 KiB |
-| `mipsel-linux-musleabi` | 1,698 KiB | 1,392 KiB |
+| `x86_64-linux-musl` | 1,466 KiB | 1,314 KiB |
+| `aarch64-linux-musl` | 1,397 KiB | 1,257 KiB |
+| `arm-linux-musleabihf` | 1,399 KiB | 1,250 KiB |
+| `mipsel-linux-musleabi` | 1,849 KiB | 1,536 KiB |
 
 ## Подготовка окружения
 

@@ -85,14 +85,14 @@ OpenWrt build recipe and `procd` init script live in `packaging/openwrt/`:
 
 ## Static Binary Sizes (Linux musl, `ReleaseSmall`, stripped)
 
-> **Note:** The measurements below reflect the baseline core prior to `h2`/`grpc`/`xhttp` transport additions. Wave 3 will refresh exact post-`h2`/`grpc`/`xhttp` binary sizes.
+Full build including all 6 VLESS transports (`raw`, `httpupgrade`, `ws`, `h2`, `grpc`, `xhttp`), REALITY, Vision, SS-2022, SOCKS5, L4, Async DNS, and UDS Control Plane:
 
 | Target | `-Dtls=mbedtls-static` | `-Dtls=none` (with REALITY + SS-2022) |
 | :--- | :---: | :---: |
-| `x86_64-linux-musl` | 1,089 KiB | 797 KiB |
-| `aarch64-linux-musl` | 1,025 KiB | 744 KiB |
-| `arm-linux-musleabihf` | 1,274 KiB | 1,127 KiB |
-| `mipsel-linux-musleabi` | 1,698 KiB | 1,392 KiB |
+| `x86_64-linux-musl` | 1,466 KiB | 1,314 KiB |
+| `aarch64-linux-musl` | 1,397 KiB | 1,257 KiB |
+| `arm-linux-musleabihf` | 1,399 KiB | 1,250 KiB |
+| `mipsel-linux-musleabi` | 1,849 KiB | 1,536 KiB |
 
 ## Development Environment
 
