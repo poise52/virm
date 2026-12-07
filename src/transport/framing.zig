@@ -59,12 +59,14 @@ pub const DecodeResult = union(enum) {
     err: anyerror,
 };
 
+pub const INLINE_HANDSHAKE_BUF_LEN: usize = 1024;
+
 pub const HttpUpgradeState = struct {
     role: Role,
     handshake_done: bool = false,
     parser: union {
-        client: httpupgrade.ClientParser,
-        server: httpupgrade.ServerParser,
+        client: httpupgrade.ClientParserCap(INLINE_HANDSHAKE_BUF_LEN),
+        server: httpupgrade.ServerParserCap(INLINE_HANDSHAKE_BUF_LEN),
     },
 };
 
@@ -74,8 +76,8 @@ pub const WsState = struct {
     key_buf: [24]u8 = undefined,
     decoder: ws.FrameDecoder,
     parser: union {
-        client: ws.ClientParser,
-        server: ws.ServerParser,
+        client: ws.ClientParserCap(INLINE_HANDSHAKE_BUF_LEN),
+        server: ws.ServerParserCap(INLINE_HANDSHAKE_BUF_LEN),
     },
 };
 
@@ -105,7 +107,7 @@ pub const GrpcState = if (has_grpc) struct {
 };
 
 pub const XhttpState = if (has_xhttp) union(enum) {
-    h1: xhttp.StreamOneState,
+    h1: xhttp.StreamOneStateCap(INLINE_HANDSHAKE_BUF_LEN),
     h2: if (has_h2) struct {
         role: Role,
         handshake_done: bool = false,
@@ -116,6 +118,22 @@ pub const XhttpState = if (has_xhttp) union(enum) {
 } else struct {
     role: Role,
     handshake_done: bool = false,
+};
+
+pub const TransportHandshake = union(enum) {
+    none,
+    httpupgrade: union(enum) {
+        client: httpupgrade.ClientParser,
+        server: httpupgrade.ServerParser,
+    },
+    ws: union(enum) {
+        client: ws.ClientParser,
+        server: ws.ServerParser,
+    },
+    xhttp_h1: if (has_xhttp) union(enum) {
+        client: xhttp.ClientParser,
+        server: xhttp.ServerParser,
+    } else void,
 };
 
 pub const TransportFraming = union(enum) {
@@ -133,8 +151,8 @@ pub const TransportFraming = union(enum) {
                 .httpupgrade = .{
                     .role = role,
                     .parser = switch (role) {
-                        .client => .{ .client = httpupgrade.ClientParser.init() },
-                        .server => .{ .server = httpupgrade.ServerParser.init() },
+                        .client => .{ .client = httpupgrade.ClientParserCap(INLINE_HANDSHAKE_BUF_LEN).init() },
+                        .server => .{ .server = httpupgrade.ServerParserCap(INLINE_HANDSHAKE_BUF_LEN).init() },
                     },
                 },
             },
@@ -147,10 +165,10 @@ pub const TransportFraming = union(enum) {
                 switch (role) {
                     .client => {
                         const key = ws.generateKey(&state.key_buf);
-                        state.parser = .{ .client = ws.ClientParser.init(key) };
+                        state.parser = .{ .client = ws.ClientParserCap(INLINE_HANDSHAKE_BUF_LEN).init(key) };
                     },
                     .server => {
-                        state.parser = .{ .server = ws.ServerParser.init() };
+                        state.parser = .{ .server = ws.ServerParserCap(INLINE_HANDSHAKE_BUF_LEN).init() };
                     },
                 }
                 break :blk .{ .ws = state };
@@ -180,11 +198,97 @@ pub const TransportFraming = union(enum) {
                 }
                 break :blk .{
                     .xhttp = .{
-                        .h1 = xhttp.StreamOneState.init(if (role == .client) .client else .server),
+                        .h1 = xhttp.StreamOneStateCap(INLINE_HANDSHAKE_BUF_LEN).init(if (role == .client) .client else .server),
                     },
                 };
             } else .raw,
         };
+    }
+
+    pub fn initWithHandshake(role: Role, opts: TransportOptions, hs: *TransportHandshake) TransportFraming {
+        switch (opts.type) {
+            .raw => {
+                hs.* = .none;
+                return .raw;
+            },
+            .httpupgrade => {
+                hs.* = .{
+                    .httpupgrade = switch (role) {
+                        .client => .{ .client = httpupgrade.ClientParser.init() },
+                        .server => .{ .server = httpupgrade.ServerParser.init() },
+                    },
+                };
+                return .{
+                    .httpupgrade = .{
+                        .role = role,
+                        .parser = undefined,
+                    },
+                };
+            },
+            .ws => {
+                var state = WsState{
+                    .role = role,
+                    .decoder = ws.FrameDecoder.init(role == .server),
+                    .parser = undefined,
+                };
+                hs.* = .{
+                    .ws = switch (role) {
+                        .client => .{ .client = ws.ClientParser.init(ws.generateKey(&state.key_buf)) },
+                        .server => .{ .server = ws.ServerParser.init() },
+                    },
+                };
+                return .{ .ws = state };
+            },
+            .h2 => {
+                hs.* = .none;
+                return if (has_h2) .{
+                    .h2 = .{
+                        .role = role,
+                        .conn = h2.H2Connection.init(if (role == .client) .client else .server),
+                    },
+                } else .raw;
+            },
+            .grpc => {
+                hs.* = .none;
+                return if (has_grpc) .{
+                    .grpc = .{
+                        .role = role,
+                        .conn = h2.H2Connection.init(if (role == .client) .client else .server),
+                    },
+                } else .raw;
+            },
+            .xhttp => {
+                if (!has_xhttp) {
+                    hs.* = .none;
+                    return .raw;
+                }
+                if (opts.use_h2 and has_h2) {
+                    hs.* = .none;
+                    return .{
+                        .xhttp = .{
+                            .h2 = .{
+                                .role = role,
+                                .conn = h2.H2Connection.init(if (role == .client) .client else .server),
+                            },
+                        },
+                    };
+                }
+                hs.* = .{
+                    .xhttp_h1 = switch (role) {
+                        .client => .{ .client = xhttp.ClientParser.init() },
+                        .server => .{ .server = xhttp.ServerParser.init() },
+                    },
+                };
+                return .{
+                    .xhttp = .{
+                        .h1 = .{
+                            .role = if (role == .client) .client else .server,
+                            .parser = undefined,
+                        },
+                    },
+                };
+            },
+        }
     }
 
     pub fn isFramed(self: *const TransportFraming) bool {
@@ -284,81 +388,57 @@ pub const TransportFraming = union(enum) {
         resp_out: []u8,
         early_data_out: ?[]u8,
     ) HandshakeResult {
+        return self.feedHandshakeInternal(null, data, opts, resp_out, early_data_out);
+    }
+
+    pub fn feedHandshakeWith(
+        self: *TransportFraming,
+        hs: *TransportHandshake,
+        data: []const u8,
+        opts: TransportOptions,
+        resp_out: []u8,
+        early_data_out: ?[]u8,
+    ) HandshakeResult {
+        return self.feedHandshakeInternal(hs, data, opts, resp_out, early_data_out);
+    }
+
+    fn feedHandshakeInternal(
+        self: *TransportFraming,
+        hs_opt: ?*TransportHandshake,
+        data: []const u8,
+        opts: TransportOptions,
+        resp_out: []u8,
+        early_data_out: ?[]u8,
+    ) HandshakeResult {
         switch (self.*) {
             .raw => return .{ .done = .{ .consumed = 0, .response_len = 0, .early_data_len = 0 } },
             .httpupgrade => |*s| {
                 if (s.handshake_done) return .{ .err = httpupgrade.Error.InvalidState };
-                switch (s.role) {
-                    .client => switch (s.parser.client.feed(data)) {
-                        .need_more => return .need_more,
-                        .err => |e| return .{ .err = e },
-                        .done => |c| {
-                            s.handshake_done = true;
-                            return .{ .done = .{ .consumed = c, .response_len = 0, .early_data_len = 0 } };
-                        },
-                    },
-                    .server => switch (s.parser.server.feed(data, opts.path, opts.host)) {
-                        .need_more => return .need_more,
-                        .reject => |st| {
-                            const r = httpupgrade.rejectResponse(st);
-                            if (resp_out.len < r.len) return .{ .err = httpupgrade.Error.BufferTooSmall };
-                            @memcpy(resp_out[0..r.len], r);
-                            return .{ .reject = .{ .status = st, .response_len = r.len } };
-                        },
-                        .done => |c| {
-                            const r = httpupgrade.RESPONSE_101;
-                            if (resp_out.len < r.len) return .{ .err = httpupgrade.Error.BufferTooSmall };
-                            @memcpy(resp_out[0..r.len], r);
-                            s.handshake_done = true;
-                            return .{ .done = .{ .consumed = c, .response_len = r.len, .early_data_len = 0 } };
-                        },
-                    },
+                if (hs_opt) |hs| {
+                    if (hs.* != .httpupgrade) return .{ .err = httpupgrade.Error.InvalidState };
+                    return switch (hs.httpupgrade) {
+                        .client => |*p| feedHttpUpgradeClient(&s.handshake_done, p, data),
+                        .server => |*p| feedHttpUpgradeServer(&s.handshake_done, p, data, opts, resp_out),
+                    };
                 }
+                return switch (s.role) {
+                    .client => feedHttpUpgradeClient(&s.handshake_done, &s.parser.client, data),
+                    .server => feedHttpUpgradeServer(&s.handshake_done, &s.parser.server, data, opts, resp_out),
+                };
             },
             .ws => |*s| {
                 if (s.handshake_done) return .{ .err = ws.Error.InvalidState };
-                switch (s.role) {
-                    .client => switch (s.parser.client.feed(data)) {
-                        .need_more => return .need_more,
-                        .err => |e| return .{ .err = e },
-                        .done => |c| {
-                            s.handshake_done = true;
-                            return .{ .done = .{ .consumed = c, .response_len = 0, .early_data_len = 0 } };
-                        },
-                    },
-                    .server => switch (s.parser.server.feed(
-                        data,
-                        opts.path,
-                        opts.host,
-                        opts.max_early_data,
-                        opts.early_data_header_name,
-                    )) {
-                        .need_more => return .need_more,
-                        .reject => |st| {
-                            const r = httpupgrade.rejectResponse(st);
-                            if (resp_out.len < r.len) return .{ .err = ws.Error.BufferTooSmall };
-                            @memcpy(resp_out[0..r.len], r);
-                            return .{ .reject = .{ .status = st, .response_len = r.len } };
-                        },
-                        .done => |d| {
-                            const r = ws.buildServerResponse(resp_out, d.key_buf[0..d.key_len]) catch |e| {
-                                return .{ .err = e };
-                            };
-                            if (d.early_data_len > 0) {
-                                if (early_data_out) |ed_dst| {
-                                    if (ed_dst.len < d.early_data_len) return .{ .err = ws.Error.BufferTooSmall };
-                                    @memcpy(ed_dst[0..d.early_data_len], d.early_data_buf[0..d.early_data_len]);
-                                }
-                            }
-                            s.handshake_done = true;
-                            return .{ .done = .{
-                                .consumed = d.consumed,
-                                .response_len = r.len,
-                                .early_data_len = d.early_data_len,
-                            } };
-                        },
-                    },
+                if (hs_opt) |hs| {
+                    if (hs.* != .ws) return .{ .err = ws.Error.InvalidState };
+                    return switch (hs.ws) {
+                        .client => |*p| feedWsClient(&s.handshake_done, p, data),
+                        .server => |*p| feedWsServer(&s.handshake_done, p, data, opts, resp_out, early_data_out),
+                    };
                 }
+                return switch (s.role) {
+                    .client => feedWsClient(&s.handshake_done, &s.parser.client, data),
+                    .server => feedWsServer(&s.handshake_done, &s.parser.server, data, opts, resp_out, early_data_out),
+                };
             },
             .h2 => |*s| {
                 if (!has_h2) return .{ .err = error.TransportNotCompiled };
@@ -377,11 +457,20 @@ pub const TransportFraming = union(enum) {
             .xhttp => |*s| {
                 if (!has_xhttp) return .{ .err = error.TransportNotCompiled };
                 switch (s.*) {
-                    .h1 => |*st| switch (st.feedHandshake(data, toXhttpOptions(opts), resp_out)) {
-                        .need_more => return .need_more,
-                        .done => |d| return .{ .done = .{ .consumed = d.consumed, .response_len = d.response_len, .early_data_len = 0 } },
-                        .reject => |r| return .{ .reject = .{ .status = r.status, .response_len = r.response_len } },
-                        .err => |e| return .{ .err = e },
+                    .h1 => |*st| {
+                        if (st.handshake_done) return .{ .err = xhttp.Error.InvalidState };
+                        const xopts = toXhttpOptions(opts);
+                        if (hs_opt) |hs| {
+                            if (hs.* != .xhttp_h1) return .{ .err = xhttp.Error.InvalidState };
+                            return switch (hs.xhttp_h1) {
+                                .client => |*p| feedXhttpClient(&st.handshake_done, p, data),
+                                .server => |*p| feedXhttpServer(&st.handshake_done, p, data, xopts, resp_out),
+                            };
+                        }
+                        return switch (st.role) {
+                            .client => feedXhttpClient(&st.handshake_done, &st.parser.client, data),
+                            .server => feedXhttpServer(&st.handshake_done, &st.parser.server, data, xopts, resp_out),
+                        };
                     },
                     .h2 => |*st| {
                         if (!has_h2) return .{ .err = error.TransportNotCompiled };
@@ -742,5 +831,162 @@ fn decodeGrpcRead(s: anytype, input: []u8, pong_out: []u8) DecodeResult {
             }
             return .{ .need_more = d.consumed };
         },
+    }
+}
+
+fn feedHttpUpgradeClient(handshake_done: *bool, parser: anytype, data: []const u8) HandshakeResult {
+    return switch (parser.feed(data)) {
+        .need_more => .need_more,
+        .err => |e| .{ .err = e },
+        .done => |c| {
+            handshake_done.* = true;
+            return .{ .done = .{ .consumed = c, .response_len = 0, .early_data_len = 0 } };
+        },
+    };
+}
+
+fn feedHttpUpgradeServer(
+    handshake_done: *bool,
+    parser: anytype,
+    data: []const u8,
+    opts: TransportOptions,
+    resp_out: []u8,
+) HandshakeResult {
+    return switch (parser.feed(data, opts.path, opts.host)) {
+        .need_more => .need_more,
+        .reject => |st| {
+            const r = httpupgrade.rejectResponse(st);
+            if (resp_out.len < r.len) return .{ .err = httpupgrade.Error.BufferTooSmall };
+            @memcpy(resp_out[0..r.len], r);
+            return .{ .reject = .{ .status = st, .response_len = r.len } };
+        },
+        .done => |c| {
+            const r = httpupgrade.RESPONSE_101;
+            if (resp_out.len < r.len) return .{ .err = httpupgrade.Error.BufferTooSmall };
+            @memcpy(resp_out[0..r.len], r);
+            handshake_done.* = true;
+            return .{ .done = .{ .consumed = c, .response_len = r.len, .early_data_len = 0 } };
+        },
+    };
+}
+
+fn feedWsClient(handshake_done: *bool, parser: anytype, data: []const u8) HandshakeResult {
+    return switch (parser.feed(data)) {
+        .need_more => .need_more,
+        .err => |e| .{ .err = e },
+        .done => |c| {
+            handshake_done.* = true;
+            return .{ .done = .{ .consumed = c, .response_len = 0, .early_data_len = 0 } };
+        },
+    };
+}
+
+fn feedWsServer(
+    handshake_done: *bool,
+    parser: anytype,
+    data: []const u8,
+    opts: TransportOptions,
+    resp_out: []u8,
+    early_data_out: ?[]u8,
+) HandshakeResult {
+    return switch (parser.feed(
+        data,
+        opts.path,
+        opts.host,
+        opts.max_early_data,
+        opts.early_data_header_name,
+    )) {
+        .need_more => .need_more,
+        .reject => |st| {
+            const r = httpupgrade.rejectResponse(st);
+            if (resp_out.len < r.len) return .{ .err = ws.Error.BufferTooSmall };
+            @memcpy(resp_out[0..r.len], r);
+            return .{ .reject = .{ .status = st, .response_len = r.len } };
+        },
+        .done => |d| {
+            const r = ws.buildServerResponse(resp_out, d.key_buf[0..d.key_len]) catch |e| {
+                return .{ .err = e };
+            };
+            if (d.early_data_len > 0) {
+                if (early_data_out) |ed_dst| {
+                    if (ed_dst.len < d.early_data_len) return .{ .err = ws.Error.BufferTooSmall };
+                    @memcpy(ed_dst[0..d.early_data_len], d.early_data_buf[0..d.early_data_len]);
+                }
+            }
+            handshake_done.* = true;
+            return .{ .done = .{
+                .consumed = d.consumed,
+                .response_len = r.len,
+                .early_data_len = d.early_data_len,
+            } };
+        },
+    };
+}
+
+fn feedXhttpClient(handshake_done: *bool, parser: anytype, data: []const u8) HandshakeResult {
+    return switch (parser.feed(data)) {
+        .need_more => .need_more,
+        .err => |e| .{ .err = e },
+        .done => |info| {
+            if (!info.chunked) return .{ .err = xhttp.Error.MalformedHttp };
+            handshake_done.* = true;
+            return .{ .done = .{ .consumed = info.consumed, .response_len = 0, .early_data_len = 0 } };
+        },
+    };
+}
+
+fn feedXhttpServer(
+    handshake_done: *bool,
+    parser: anytype,
+    data: []const u8,
+    opts: xhttp.Options,
+    resp_out: []u8,
+) HandshakeResult {
+    return switch (parser.feed(data, opts.path, opts.host, .stream_one)) {
+        .need_more => .need_more,
+        .reject => |st| {
+            const r = xhttp.rejectResponse(st);
+            if (resp_out.len < r.len) return .{ .err = xhttp.Error.BufferTooSmall };
+            @memcpy(resp_out[0..r.len], r);
+            return .{ .reject = .{ .status = st, .response_len = r.len } };
+        },
+        .done => |info| {
+            const r = xhttp.buildStreamResponse(resp_out, true) catch |e| return .{ .err = e };
+            handshake_done.* = true;
+            return .{ .done = .{ .consumed = info.consumed, .response_len = r.len, .early_data_len = 0 } };
+        },
+    };
+}
+
+comptime {
+    std.debug.assert(@sizeOf(TransportFraming) <= 2048);
+}
+
+test "framing: TransportFraming size budget and TransportHandshake roundtrip" {
+    try std.testing.expect(@sizeOf(TransportFraming) <= 2048);
+
+    const opts = TransportOptions{
+        .type = .ws,
+        .path = "/ws",
+        .host = "virm.test",
+    };
+    var cli_hs: TransportHandshake = undefined;
+    var srv_hs: TransportHandshake = undefined;
+    var cli = TransportFraming.initWithHandshake(.client, opts, &cli_hs);
+    var srv = TransportFraming.initWithHandshake(.server, opts, &srv_hs);
+
+    var req_buf: [512]u8 = undefined;
+    const req = try cli.buildClientHandshake(opts, &.{}, &req_buf);
+
+    var resp_buf: [512]u8 = undefined;
+    switch (srv.feedHandshakeWith(&srv_hs, req, opts, &resp_buf, null)) {
+        .done => |d| {
+            try std.testing.expect(srv.isHandshakeDone());
+            switch (cli.feedHandshakeWith(&cli_hs, resp_buf[0..d.response_len], opts, &.{}, null)) {
+                .done => try std.testing.expect(cli.isHandshakeDone()),
+                else => return error.TestUnexpectedResult,
+            }
+        },
+        else => return error.TestUnexpectedResult,
     }
 }

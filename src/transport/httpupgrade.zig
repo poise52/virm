@@ -56,76 +56,86 @@ pub fn buildClientRequest(out: []u8, path: []const u8, host: []const u8) Error![
     ) catch return Error.BufferTooSmall;
 }
 
-pub const ClientParser = struct {
-    buf: [MAX_HTTP_HEADER_LEN]u8 = undefined,
-    len: usize = 0,
-    done: bool = false,
+pub fn ClientParserCap(comptime cap: usize) type {
+    return struct {
+        const Self = @This();
+        buf: [cap]u8 = undefined,
+        len: usize = 0,
+        done: bool = false,
 
-    pub fn init() ClientParser {
-        return .{};
-    }
-
-    pub fn feed(self: *ClientParser, data: []const u8) ClientFeedResult {
-        if (self.done) return .{ .err = Error.InvalidState };
-        if (data.len == 0) return .need_more;
-
-        const prev_len = self.len;
-        const copy_len = @min(data.len, MAX_HTTP_HEADER_LEN - prev_len);
-        @memcpy(self.buf[prev_len .. prev_len + copy_len], data[0..copy_len]);
-        self.len += copy_len;
-
-        const search_start = if (prev_len >= 3) prev_len - 3 else 0;
-        const rel_end = std.mem.indexOf(u8, self.buf[search_start..self.len], "\r\n\r\n") orelse {
-            if (self.len >= MAX_HTTP_HEADER_LEN) return .{ .err = Error.MalformedHttp };
-            return .need_more;
-        };
-
-        const header_end = search_start + rel_end + 4;
-        const consumed = header_end - prev_len;
-        validateClient101(self.buf[0..header_end]) catch |e| return .{ .err = e };
-        self.done = true;
-        return .{ .done = consumed };
-    }
-};
-
-pub const ServerParser = struct {
-    buf: [MAX_HTTP_HEADER_LEN]u8 = undefined,
-    len: usize = 0,
-    done: bool = false,
-
-    pub fn init() ServerParser {
-        return .{};
-    }
-
-    pub fn feed(
-        self: *ServerParser,
-        data: []const u8,
-        expected_path: []const u8,
-        expected_host: ?[]const u8,
-    ) ServerFeedResult {
-        if (self.done) return .{ .reject = 400 };
-        if (data.len == 0) return .need_more;
-
-        const prev_len = self.len;
-        const copy_len = @min(data.len, MAX_HTTP_HEADER_LEN - prev_len);
-        @memcpy(self.buf[prev_len .. prev_len + copy_len], data[0..copy_len]);
-        self.len += copy_len;
-
-        const search_start = if (prev_len >= 3) prev_len - 3 else 0;
-        const rel_end = std.mem.indexOf(u8, self.buf[search_start..self.len], "\r\n\r\n") orelse {
-            if (self.len >= MAX_HTTP_HEADER_LEN) return .{ .reject = 400 };
-            return .need_more;
-        };
-
-        const header_end = search_start + rel_end + 4;
-        const consumed = header_end - prev_len;
-        if (validateServerRequest(self.buf[0..header_end], expected_path, expected_host)) |status| {
-            return .{ .reject = status };
+        pub fn init() Self {
+            return .{};
         }
-        self.done = true;
-        return .{ .done = consumed };
-    }
-};
+
+        pub fn feed(self: *Self, data: []const u8) ClientFeedResult {
+            if (self.done) return .{ .err = Error.InvalidState };
+            if (data.len == 0) return .need_more;
+
+            const prev_len = self.len;
+            const copy_len = @min(data.len, cap - prev_len);
+            @memcpy(self.buf[prev_len .. prev_len + copy_len], data[0..copy_len]);
+            self.len += copy_len;
+
+            const search_start = if (prev_len >= 3) prev_len - 3 else 0;
+            const rel_end = std.mem.indexOf(u8, self.buf[search_start..self.len], "\r\n\r\n") orelse {
+                if (self.len >= cap) return .{ .err = Error.MalformedHttp };
+                return .need_more;
+            };
+
+            const header_end = search_start + rel_end + 4;
+            const consumed = header_end - prev_len;
+            validateClient101(self.buf[0..header_end]) catch |e| return .{ .err = e };
+            self.done = true;
+            return .{ .done = consumed };
+        }
+    };
+}
+
+pub const ClientParser = ClientParserCap(MAX_HTTP_HEADER_LEN);
+
+pub fn ServerParserCap(comptime cap: usize) type {
+    return struct {
+        const Self = @This();
+        buf: [cap]u8 = undefined,
+        len: usize = 0,
+        done: bool = false,
+
+        pub fn init() Self {
+            return .{};
+        }
+
+        pub fn feed(
+            self: *Self,
+            data: []const u8,
+            expected_path: []const u8,
+            expected_host: ?[]const u8,
+        ) ServerFeedResult {
+            if (self.done) return .{ .reject = 400 };
+            if (data.len == 0) return .need_more;
+
+            const prev_len = self.len;
+            const copy_len = @min(data.len, cap - prev_len);
+            @memcpy(self.buf[prev_len .. prev_len + copy_len], data[0..copy_len]);
+            self.len += copy_len;
+
+            const search_start = if (prev_len >= 3) prev_len - 3 else 0;
+            const rel_end = std.mem.indexOf(u8, self.buf[search_start..self.len], "\r\n\r\n") orelse {
+                if (self.len >= cap) return .{ .reject = 400 };
+                return .need_more;
+            };
+
+            const header_end = search_start + rel_end + 4;
+            const consumed = header_end - prev_len;
+            if (validateServerRequest(self.buf[0..header_end], expected_path, expected_host)) |status| {
+                return .{ .reject = status };
+            }
+            self.done = true;
+            return .{ .done = consumed };
+        }
+    };
+}
+
+pub const ServerParser = ServerParserCap(MAX_HTTP_HEADER_LEN);
 
 fn validateClient101(raw: []const u8) Error!void {
     const first_crlf = std.mem.indexOf(u8, raw, "\r\n") orelse return Error.MalformedHttp;

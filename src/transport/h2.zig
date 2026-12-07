@@ -716,8 +716,21 @@ pub const FrameFeedResult = union(enum) {
 };
 
 pub const FrameDecoder = struct {
-    buf: [FRAME_HEADER_LEN + MAX_FRAME_SIZE]u8 = undefined,
+    pub const MAX_CTRL_BUF: usize = 1024;
+
+    const State = enum {
+        idle,
+        data_pad_len,
+        data_payload,
+        data_padding,
+    };
+
+    buf: [FRAME_HEADER_LEN + MAX_CTRL_BUF]u8 = undefined,
     len: usize = 0,
+    state: State = .idle,
+    data_hdr: FrameHeader = undefined,
+    data_rem: usize = 0,
+    pad_rem: usize = 0,
 
     pub fn init() FrameDecoder {
         return .{};
@@ -742,6 +755,7 @@ pub const FrameDecoder = struct {
                     .consumed = total,
                 } };
             }
+            if (hdr.length > MAX_CTRL_BUF) return .{ .err = Error.FrameSizeError };
             @memcpy(self.buf[0..data.len], data);
             self.len = data.len;
             return .need_more;
@@ -757,6 +771,7 @@ pub const FrameDecoder = struct {
 
             const hdr = FrameHeader.decode(self.buf[0..FRAME_HEADER_LEN]);
             if (hdr.length > MAX_FRAME_SIZE) return .{ .err = Error.FrameSizeError };
+            if (hdr.length > MAX_CTRL_BUF) return .{ .err = Error.FrameSizeError };
             const total = FRAME_HEADER_LEN + @as(usize, hdr.length);
             const rem_data = data[take..];
             const rem_needed = total - self.len;
@@ -778,6 +793,7 @@ pub const FrameDecoder = struct {
 
         const hdr = FrameHeader.decode(self.buf[0..FRAME_HEADER_LEN]);
         if (hdr.length > MAX_FRAME_SIZE) return .{ .err = Error.FrameSizeError };
+        if (hdr.length > MAX_CTRL_BUF) return .{ .err = Error.FrameSizeError };
         const total = FRAME_HEADER_LEN + @as(usize, hdr.length);
         const rem_needed = total - prev_len;
         if (data.len < rem_needed) {
@@ -860,6 +876,7 @@ pub const H2Connection = struct {
     next_stream_id: u31,
     last_peer_stream_id: u31 = 0,
     goaway_received: bool = false,
+    pending_wu: bool = false,
     decoder: FrameDecoder = FrameDecoder.init(),
 
     pub fn init(role: Role) H2Connection {
@@ -964,6 +981,195 @@ pub const H2Connection = struct {
             if (self.preface_pos < CLIENT_PREFACE.len) return .need_more;
             self.preface_done = true;
             return .{ .preface_done = take };
+        }
+
+        switch (self.decoder.state) {
+            .idle => return self.feedIdle(data, ctrl_out),
+            .data_pad_len => {
+                const pad_len = data[0];
+                if (1 + @as(usize, pad_len) > self.decoder.data_hdr.length) {
+                    return .{ .err = Error.ProtocolError };
+                }
+                self.decoder.data_rem = self.decoder.data_hdr.length - 1 - pad_len;
+                self.decoder.pad_rem = pad_len;
+                return self.streamDataPayload(data[1..], 1, ctrl_out);
+            },
+            .data_payload => return self.streamDataPayload(data, 0, ctrl_out),
+            .data_padding => {
+                const skip = @min(data.len, self.decoder.pad_rem);
+                self.decoder.pad_rem -= skip;
+                if (self.decoder.pad_rem == 0) {
+                    self.decoder.state = .idle;
+                    return .{ .data = .{
+                        .stream_id = self.decoder.data_hdr.stream_id,
+                        .payload = data[0..0],
+                        .end_stream = (self.decoder.data_hdr.flags & Flags.END_STREAM) != 0,
+                        .window_update_frame = self.takePendingWindowUpdate(ctrl_out) catch |e| return .{ .err = e },
+                        .consumed = skip,
+                    } };
+                }
+                return .{ .ignored = skip };
+            },
+        }
+    }
+
+    fn takePendingWindowUpdate(self: *H2Connection, ctrl_out: []u8) Error![]const u8 {
+        if (!self.pending_wu) return ctrl_out[0..0];
+        self.pending_wu = false;
+        const inc: u31 = @intCast(DEFAULT_WINDOW_SIZE - self.recv_window);
+        if (ctrl_out.len < FRAME_HEADER_LEN + 4) return Error.BufferTooSmall;
+        const wu = encodeWindowUpdate(ctrl_out[0 .. FRAME_HEADER_LEN + 4], 0, inc) catch return Error.FlowControlError;
+        self.recv_window += inc;
+        return wu;
+    }
+
+    fn beginDataFrame(self: *H2Connection, hdr: FrameHeader, rest: []const u8, hdr_consumed: usize, ctrl_out: []u8) ConnectionEvent {
+        if (hdr.stream_id == 0) return .{ .err = Error.StreamIdZero };
+        if (hdr.length > self.recv_window) return .{ .err = Error.FlowControlError };
+        self.recv_window -= hdr.length;
+        if (self.recv_window <= DEFAULT_WINDOW_SIZE / 2) {
+            self.pending_wu = true;
+        }
+        self.decoder.data_hdr = hdr;
+
+        if ((hdr.flags & Flags.PADDED) != 0) {
+            if (hdr.length < 1) return .{ .err = Error.FrameSizeError };
+            if (rest.len == 0) {
+                self.decoder.state = .data_pad_len;
+                return .need_more;
+            }
+            const pad_len = rest[0];
+            if (1 + @as(usize, pad_len) > hdr.length) return .{ .err = Error.ProtocolError };
+            self.decoder.data_rem = hdr.length - 1 - pad_len;
+            self.decoder.pad_rem = pad_len;
+            return self.streamDataPayload(rest[1..], hdr_consumed + 1, ctrl_out);
+        }
+
+        self.decoder.data_rem = hdr.length;
+        self.decoder.pad_rem = 0;
+        return self.streamDataPayload(rest, hdr_consumed, ctrl_out);
+    }
+
+    fn streamDataPayload(self: *H2Connection, data: []const u8, base_consumed: usize, ctrl_out: []u8) ConnectionEvent {
+        const wu = self.takePendingWindowUpdate(ctrl_out) catch |e| return .{ .err = e };
+        if (self.decoder.data_rem == 0) {
+            if (self.decoder.pad_rem > 0) {
+                const skip = @min(data.len, self.decoder.pad_rem);
+                self.decoder.pad_rem -= skip;
+                if (self.decoder.pad_rem == 0) {
+                    self.decoder.state = .idle;
+                    return .{ .data = .{
+                        .stream_id = self.decoder.data_hdr.stream_id,
+                        .payload = data[0..0],
+                        .end_stream = (self.decoder.data_hdr.flags & Flags.END_STREAM) != 0,
+                        .window_update_frame = wu,
+                        .consumed = base_consumed + skip,
+                    } };
+                }
+                self.decoder.state = .data_padding;
+                return .{ .data = .{
+                    .stream_id = self.decoder.data_hdr.stream_id,
+                    .payload = data[0..0],
+                    .end_stream = false,
+                    .window_update_frame = wu,
+                    .consumed = base_consumed + skip,
+                } };
+            }
+            self.decoder.state = .idle;
+            return .{ .data = .{
+                .stream_id = self.decoder.data_hdr.stream_id,
+                .payload = data[0..0],
+                .end_stream = (self.decoder.data_hdr.flags & Flags.END_STREAM) != 0,
+                .window_update_frame = wu,
+                .consumed = base_consumed,
+            } };
+        }
+
+        const take = @min(data.len, self.decoder.data_rem);
+        if (take == 0) {
+            self.decoder.state = .data_payload;
+            if (wu.len > 0) {
+                return .{ .data = .{
+                    .stream_id = self.decoder.data_hdr.stream_id,
+                    .payload = data[0..0],
+                    .end_stream = false,
+                    .window_update_frame = wu,
+                    .consumed = base_consumed,
+                } };
+            }
+            return .need_more;
+        }
+
+        self.decoder.data_rem -= take;
+        if (self.decoder.data_rem == 0) {
+            if (self.decoder.pad_rem > 0) {
+                const skip = @min(data.len - take, self.decoder.pad_rem);
+                self.decoder.pad_rem -= skip;
+                self.decoder.state = if (self.decoder.pad_rem == 0) .idle else .data_padding;
+                return .{ .data = .{
+                    .stream_id = self.decoder.data_hdr.stream_id,
+                    .payload = data[0..take],
+                    .end_stream = (self.decoder.pad_rem == 0) and ((self.decoder.data_hdr.flags & Flags.END_STREAM) != 0),
+                    .window_update_frame = wu,
+                    .consumed = base_consumed + take + skip,
+                } };
+            }
+            self.decoder.state = .idle;
+            return .{ .data = .{
+                .stream_id = self.decoder.data_hdr.stream_id,
+                .payload = data[0..take],
+                .end_stream = (self.decoder.data_hdr.flags & Flags.END_STREAM) != 0,
+                .window_update_frame = wu,
+                .consumed = base_consumed + take,
+            } };
+        }
+
+        self.decoder.state = .data_payload;
+        return .{ .data = .{
+            .stream_id = self.decoder.data_hdr.stream_id,
+            .payload = data[0..take],
+            .end_stream = false,
+            .window_update_frame = wu,
+            .consumed = base_consumed + take,
+        } };
+    }
+
+    fn feedIdle(self: *H2Connection, data: []const u8, ctrl_out: []u8) ConnectionEvent {
+        if (self.decoder.len == 0) {
+            if (data.len >= FRAME_HEADER_LEN) {
+                const hdr = FrameHeader.decode(data[0..FRAME_HEADER_LEN]);
+                if (hdr.length > MAX_FRAME_SIZE) return .{ .err = Error.FrameSizeError };
+                if (hdr.frame_type == .data) {
+                    return self.beginDataFrame(hdr, data[FRAME_HEADER_LEN..], FRAME_HEADER_LEN, ctrl_out);
+                }
+            }
+        } else if (self.decoder.len < FRAME_HEADER_LEN) {
+            const need_hdr = FRAME_HEADER_LEN - self.decoder.len;
+            const take = @min(need_hdr, data.len);
+            @memcpy(self.decoder.buf[self.decoder.len .. self.decoder.len + take], data[0..take]);
+            self.decoder.len += take;
+            if (self.decoder.len < FRAME_HEADER_LEN) return .need_more;
+
+            const hdr = FrameHeader.decode(self.decoder.buf[0..FRAME_HEADER_LEN]);
+            if (hdr.length > MAX_FRAME_SIZE) return .{ .err = Error.FrameSizeError };
+            if (hdr.frame_type == .data) {
+                self.decoder.len = 0;
+                return self.beginDataFrame(hdr, data[take..], take, ctrl_out);
+            }
+            if (hdr.length > FrameDecoder.MAX_CTRL_BUF) return .{ .err = Error.FrameSizeError };
+            const total = FRAME_HEADER_LEN + @as(usize, hdr.length);
+            const rem_data = data[take..];
+            const rem_needed = total - self.decoder.len;
+            if (rem_data.len < rem_needed) {
+                @memcpy(self.decoder.buf[self.decoder.len .. self.decoder.len + rem_data.len], rem_data);
+                self.decoder.len += rem_data.len;
+                return .need_more;
+            }
+            if (rem_needed > 0) {
+                @memcpy(self.decoder.buf[self.decoder.len .. self.decoder.len + rem_needed], rem_data[0..rem_needed]);
+            }
+            self.decoder.len = 0;
+            return self.handleFrame(hdr, self.decoder.buf[FRAME_HEADER_LEN..total], take + rem_needed, ctrl_out);
         }
 
         const res = self.decoder.feed(data);
