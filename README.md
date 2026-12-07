@@ -89,10 +89,10 @@ Full build including all 6 VLESS transports (`raw`, `httpupgrade`, `ws`, `h2`, `
 
 | Target | `-Dtls=mbedtls-static` | `-Dtls=none` (with REALITY + SS-2022) |
 | :--- | :---: | :---: |
-| `x86_64-linux-musl` | 1,466 KiB | 1,314 KiB |
-| `aarch64-linux-musl` | 1,397 KiB | 1,257 KiB |
-| `arm-linux-musleabihf` | 1,399 KiB | 1,250 KiB |
-| `mipsel-linux-musleabi` | 1,849 KiB | 1,536 KiB |
+| `x86_64-linux-musl` | 1,411 KiB | 1,261 KiB |
+| `aarch64-linux-musl` | 1,340 KiB | 1,203 KiB |
+| `arm-linux-musleabihf` | 1,357 KiB | 1,249 KiB |
+| `mipsel-linux-musleabi` | 1,809 KiB | 1,536 KiB |
 
 ## Development Environment
 
