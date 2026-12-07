@@ -1,4 +1,5 @@
 const std = @import("std");
+const virm = @import("virm");
 
 pub const test_net = @import("test_net.zig");
 pub const io_gates_test = @import("io_gates_test.zig");
@@ -12,6 +13,9 @@ pub const transport_test = @import("transport_test.zig");
 pub const control_test = @import("control_test.zig");
 pub const reality_test = @import("reality_test.zig");
 pub const ss2022_test = @import("ss2022_test.zig");
+pub const h2_grpc_test = if (virm.transport.framing.has_grpc) @import("h2_grpc_test.zig") else struct {};
+pub const xhttp_test = if (virm.transport.framing.has_xhttp) @import("xhttp_test.zig") else struct {};
+pub const wave2_integration_test = @import("wave2_integration_test.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -27,4 +31,7 @@ test {
     std.testing.refAllDecls(control_test);
     std.testing.refAllDecls(reality_test);
     std.testing.refAllDecls(ss2022_test);
+    std.testing.refAllDecls(h2_grpc_test);
+    std.testing.refAllDecls(xhttp_test);
+    std.testing.refAllDecls(wave2_integration_test);
 }

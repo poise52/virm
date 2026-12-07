@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const grpc = if (@hasDecl(@import("root"), "test_net")) @import("virm").transport.grpc else @import("grpc");
+const grpc = @import("virm").transport.grpc;
 const h2 = grpc.h2;
 
 test "h2: preface, SETTINGS (HEADER_TABLE_SIZE=0), SETTINGS ACK, and fragmented feed" {

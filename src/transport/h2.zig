@@ -394,7 +394,7 @@ fn decodeInt(in: []const u8, prefix_bits: u4) Error!struct { value: usize, consu
     var val: usize = in[0] & @as(u8, @intCast(max_prefix));
     if (val < max_prefix) return .{ .value = val, .consumed = 1 };
 
-    var m: u6 = 0;
+    var m: std.math.Log2Int(usize) = 0;
     var pos: usize = 1;
     while (pos < in.len) {
         const b = in[pos];

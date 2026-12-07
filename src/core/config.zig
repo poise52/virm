@@ -52,6 +52,9 @@ pub const TransportConfig = struct {
     host: ?[]const u8 = null,
     max_early_data: u32 = 0,
     early_data_header_name: []const u8 = "Sec-WebSocket-Protocol",
+    service_name: []const u8 = "GunService",
+    mode: ?[]const u8 = null,
+    x_padding_bytes: ?[]const u8 = null,
 };
 
 /// TLS configuration shared by inbound listeners and outbound connectors.
@@ -62,6 +65,7 @@ pub const TlsConfig = struct {
     ca_path: ?[]const u8 = null,
     cert_path: ?[]const u8 = null,
     key_path: ?[]const u8 = null,
+    fingerprint: ?[]const u8 = null,
 };
 
 pub const RealityConfig = struct {

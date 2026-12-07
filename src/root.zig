@@ -28,6 +28,7 @@ pub const adapter = struct {
     pub const l4_tcp = @import("adapter/l4_tcp.zig");
     pub const l4_udp = @import("adapter/l4_udp.zig");
     pub const socks5 = @import("adapter/socks5.zig");
+    pub const socks5_vless = @import("adapter/socks5_vless.zig");
     pub const vless = @import("adapter/vless.zig");
     pub const ss2022 = @import("adapter/ss2022.zig");
 };
@@ -40,6 +41,7 @@ pub const protocol = struct {
     pub const socks5 = @import("protocol/socks5.zig");
     pub const socks5_udp = @import("protocol/socks5_udp.zig");
     pub const vless = @import("protocol/vless.zig");
+    pub const vless_uri = @import("protocol/vless_uri.zig");
     pub const vision = @import("protocol/vision.zig");
     pub const ss2022 = if (build_options.with_ss2022) @import("protocol/ss2022.zig") else struct {};
 };
@@ -57,6 +59,9 @@ pub const security = struct {
 pub const transport = struct {
     pub const httpupgrade = @import("transport/httpupgrade.zig");
     pub const ws = @import("transport/ws.zig");
+    pub const h2 = if (build_options.with_grpc or build_options.with_xhttp) @import("transport/h2.zig") else struct {};
+    pub const grpc = if (build_options.with_grpc) @import("transport/grpc.zig") else struct {};
+    pub const xhttp = if (build_options.with_xhttp) @import("transport/xhttp.zig") else struct {};
     pub const framing = @import("transport/framing.zig");
 };
 
@@ -91,6 +96,7 @@ pub const DnsResolver = dns.resolver.DnsResolver;
 pub const L4TcpServer = adapter.l4_tcp.L4TcpServer;
 pub const L4UdpServer = adapter.l4_udp.L4UdpServer;
 pub const Socks5Server = adapter.socks5.Socks5Server;
+pub const Socks5VlessServer = adapter.socks5_vless.Socks5VlessServer;
 pub const VlessServer = adapter.vless.VlessServer;
 pub const VlessOutboundConn = adapter.vless.VlessOutboundConn;
 pub const VlessForwardServer = adapter.vless.VlessForwardServer;
@@ -121,6 +127,9 @@ pub fn compiledCapabilities() core.capability.CompiledCapabilities {
         .has_ss2022 = build_options.with_ss2022,
         .has_httpupgrade = true,
         .has_ws = true,
+        .has_h2 = build_options.with_grpc,
+        .has_grpc = build_options.with_grpc,
+        .has_xhttp = build_options.with_xhttp,
         .has_vless = true,
     };
 }
@@ -145,6 +154,7 @@ test {
     std.testing.refAllDecls(adapter.l4_tcp);
     std.testing.refAllDecls(adapter.l4_udp);
     std.testing.refAllDecls(adapter.socks5);
+    std.testing.refAllDecls(adapter.socks5_vless);
     std.testing.refAllDecls(adapter.vless);
     std.testing.refAllDecls(adapter.ss2022);
     std.testing.refAllDecls(net);
@@ -153,6 +163,7 @@ test {
     std.testing.refAllDecls(protocol.socks5);
     std.testing.refAllDecls(protocol.socks5_udp);
     std.testing.refAllDecls(protocol.vless);
+    std.testing.refAllDecls(protocol.vless_uri);
     std.testing.refAllDecls(protocol.vision);
     std.testing.refAllDecls(protocol.ss2022);
     std.testing.refAllDecls(routing);
@@ -164,5 +175,8 @@ test {
     std.testing.refAllDecls(transport);
     std.testing.refAllDecls(transport.httpupgrade);
     std.testing.refAllDecls(transport.ws);
+    std.testing.refAllDecls(transport.h2);
+    std.testing.refAllDecls(transport.grpc);
+    std.testing.refAllDecls(transport.xhttp);
     std.testing.refAllDecls(transport.framing);
 }

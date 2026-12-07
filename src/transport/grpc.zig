@@ -140,9 +140,9 @@ fn encodeVarint(out: []u8, val: usize) Error!usize {
 
 fn decodeVarint(in: []const u8) Error!struct { value: usize, consumed: usize } {
     var val: usize = 0;
-    var shift: u6 = 0;
+    var shift: std.math.Log2Int(usize) = 0;
     for (in, 0..) |b, i| {
-        if (i >= 5) return Error.VarintOverflow;
+        if (i >= 5 or shift >= @bitSizeOf(usize) - 7) return Error.VarintOverflow;
         val |= @as(usize, b & 0x7f) << shift;
         if ((b & 0x80) == 0) return .{ .value = val, .consumed = i + 1 };
         shift += 7;

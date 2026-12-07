@@ -1,5 +1,5 @@
 const std = @import("std");
-const xhttp = @import("xhttp");
+const xhttp = @import("virm").transport.xhttp;
 
 test "xhttp: padding range parsing and X-Padding generation" {
     const r1 = try xhttp.PaddingRange.parse("100-1000");

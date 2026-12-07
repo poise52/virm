@@ -24,6 +24,9 @@ pub const Transport = enum {
     raw,
     httpupgrade,
     ws,
+    h2,
+    grpc,
+    xhttp,
 };
 
 /// Transport security layer.
@@ -88,6 +91,9 @@ pub const CompiledCapabilities = struct {
     has_ss2022: bool = false,
     has_httpupgrade: bool = false,
     has_ws: bool = false,
+    has_h2: bool = false,
+    has_grpc: bool = false,
+    has_xhttp: bool = false,
     has_vless: bool = false,
     os: std.Target.Os.Tag = builtin.os.tag,
 
@@ -99,6 +105,9 @@ pub const CompiledCapabilities = struct {
             .has_ss2022 = build_options.with_ss2022,
             .has_httpupgrade = true,
             .has_ws = true,
+            .has_h2 = build_options.with_grpc,
+            .has_grpc = build_options.with_grpc,
+            .has_xhttp = build_options.with_xhttp,
             .has_vless = true,
         };
     }
@@ -171,6 +180,9 @@ pub fn validate(tuple: CapabilityTuple, compiled: CompiledCapabilities) Capabili
                 .raw => {},
                 .httpupgrade => if (!compiled.has_httpupgrade) return CapabilityError.TransportNotCompiled,
                 .ws => if (!compiled.has_ws) return CapabilityError.TransportNotCompiled,
+                .h2 => if (!compiled.has_h2) return CapabilityError.TransportNotCompiled,
+                .grpc => if (!compiled.has_grpc) return CapabilityError.TransportNotCompiled,
+                .xhttp => if (!compiled.has_xhttp) return CapabilityError.TransportNotCompiled,
             }
 
             switch (tuple.security) {
@@ -178,7 +190,9 @@ pub fn validate(tuple: CapabilityTuple, compiled: CompiledCapabilities) Capabili
                 .tls => if (!compiled.has_tls) return CapabilityError.TlsNotCompiled,
                 .reality => {
                     if (!compiled.has_reality) return CapabilityError.RealityNotCompiled;
-                    if (tuple.transport == .ws) return CapabilityError.IncompatibleTransportSecurity;
+                    if (tuple.transport == .ws or tuple.transport == .httpupgrade) {
+                        return CapabilityError.IncompatibleTransportSecurity;
+                    }
                 },
             }
 

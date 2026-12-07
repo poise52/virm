@@ -13,6 +13,7 @@ const Router = virm.Router;
 const Rule = virm.Rule;
 const OutboundAction = virm.OutboundAction;
 const Socks5Server = virm.Socks5Server;
+const Socks5VlessServer = virm.Socks5VlessServer;
 const L4TcpServer = virm.L4TcpServer;
 const L4UdpServer = virm.L4UdpServer;
 const VlessServer = virm.VlessServer;
@@ -45,6 +46,7 @@ fn printUsage() void {
         \\Options:
         \\  --config, -c <path.json>         Load engine configuration from JSON file
         \\  --xray-config <path.json>        Load Xray JSON subset configuration
+        \\  --vless-uri <vless://...>        Run SOCKS5 -> VLESS client from a VLESS URI
         \\  --control-socket <path>          Enable UDS JSON-RPC control plane socket
         \\  --listen, -l <ip:port>           Listener address and port (default: 127.0.0.1:1080)
         \\  --mode, -m <socks5|l4|l4_udp>    Proxy mode (default: socks5)
@@ -92,6 +94,15 @@ fn buildRouter(arena: std.mem.Allocator, cfg: config.EngineConfig) !Router {
     return Router.initStatic(rules, default_act);
 }
 
+fn openTcpListener(listen_info: anytype) !sys.Fd {
+    const listener_fd = try sys.createNonBlockingTcpSocket(listen_info.family);
+    errdefer sys.closeSocket(listener_fd);
+    try sys.setReuseAddress(listener_fd);
+    try sys.bindSocket(listener_fd, listen_info.sa.asSockAddr(), listen_info.sa.len);
+    try sys.listenSocket(listener_fd, 128);
+    return listener_fd;
+}
+
 fn runSocks5(
     runtime_alloc: std.mem.Allocator,
     listen_str: []const u8,
@@ -100,11 +111,8 @@ fn runSocks5(
     cfg: virm.WorkerConfig,
     opts: virm.adapter.socks5.Socks5Options,
 ) !void {
-    const listener_fd = try sys.createNonBlockingTcpSocket(listen_info.family);
+    const listener_fd = try openTcpListener(listen_info);
     defer sys.closeSocket(listener_fd);
-    try sys.setReuseAddress(listener_fd);
-    try sys.bindSocket(listener_fd, listen_info.sa.asSockAddr(), listen_info.sa.len);
-    try sys.listenSocket(listener_fd, 128);
 
     var server = try Socks5Server.initWithOptions(runtime_alloc, listener_fd, router, cfg, opts);
     defer server.deinit();
@@ -132,11 +140,8 @@ fn runL4Tcp(
     cfg: virm.WorkerConfig,
     direct_opts: DirectOptions,
 ) !void {
-    const listener_fd = try sys.createNonBlockingTcpSocket(listen_info.family);
+    const listener_fd = try openTcpListener(listen_info);
     defer sys.closeSocket(listener_fd);
-    try sys.setReuseAddress(listener_fd);
-    try sys.bindSocket(listener_fd, listen_info.sa.asSockAddr(), listen_info.sa.len);
-    try sys.listenSocket(listener_fd, 128);
 
     var server = try L4TcpServer.initWithOptions(runtime_alloc, listener_fd, target_ep, cfg, direct_opts);
     defer server.deinit();
@@ -229,11 +234,8 @@ fn runVlessInbound(
     active_snap: ?*config.ConfigSnapshot,
     flow: capability.Flow,
 ) !void {
-    const listener_fd = try sys.createNonBlockingTcpSocket(listen_info.family);
+    const listener_fd = try openTcpListener(listen_info);
     defer sys.closeSocket(listener_fd);
-    try sys.setReuseAddress(listener_fd);
-    try sys.bindSocket(listener_fd, listen_info.sa.asSockAddr(), listen_info.sa.len);
-    try sys.listenSocket(listener_fd, 128);
 
     var registry = UserRegistry.initWithIo(runtime_alloc, io);
     defer registry.deinit();
@@ -311,11 +313,8 @@ fn runVlessForward(
     cfg: virm.WorkerConfig,
     opts: virm.adapter.vless.VlessOutboundOptions,
 ) !void {
-    const listener_fd = try sys.createNonBlockingTcpSocket(listen_info.family);
+    const listener_fd = try openTcpListener(listen_info);
     defer sys.closeSocket(listener_fd);
-    try sys.setReuseAddress(listener_fd);
-    try sys.bindSocket(listener_fd, listen_info.sa.asSockAddr(), listen_info.sa.len);
-    try sys.listenSocket(listener_fd, 128);
 
     var server = try VlessForwardServer.init(runtime_alloc, listener_fd, target_ep, cfg, opts);
     defer server.deinit();
@@ -324,6 +323,33 @@ fn runVlessForward(
         listen_str,
         target_str,
         opts.tls.enabled,
+    });
+
+    while (true) {
+        _ = server.step(500) catch |err| {
+            std.debug.print("Reactor step error: {s}\n", .{@errorName(err)});
+            break;
+        };
+    }
+}
+
+fn runSocks5Vless(
+    runtime_alloc: std.mem.Allocator,
+    listen_str: []const u8,
+    listen_info: anytype,
+    cfg: virm.WorkerConfig,
+    opts: virm.adapter.socks5_vless.Socks5VlessOptions,
+) !void {
+    const listener_fd = try openTcpListener(listen_info);
+    defer sys.closeSocket(listener_fd);
+
+    var server = try Socks5VlessServer.init(runtime_alloc, listener_fd, cfg, opts);
+    defer server.deinit();
+
+    std.debug.print("virm listening on {s} (mode=socks5->vless, transport={s}, security={s})\n", .{
+        listen_str,
+        @tagName(opts.vless.transport.type),
+        if (opts.vless.reality.enabled) "reality" else if (opts.vless.tls.enabled) "tls" else "plain",
     });
 
     while (true) {
@@ -349,11 +375,8 @@ fn runSs2022Inbound(
     const method = ss_mod.Method.fromString(method_str) orelse return error.InvalidConfig;
     const psk = try ss_mod.Psk.fromBase64(method, password);
 
-    const listener_fd = try sys.createNonBlockingTcpSocket(listen_info.family);
+    const listener_fd = try openTcpListener(listen_info);
     defer sys.closeSocket(listener_fd);
-    try sys.setReuseAddress(listener_fd);
-    try sys.bindSocket(listener_fd, listen_info.sa.asSockAddr(), listen_info.sa.len);
-    try sys.listenSocket(listener_fd, 128);
 
     var server = try Ss2022TcpServer.init(runtime_alloc, listener_fd, router, cfg, .{
         .psk = psk,
@@ -392,9 +415,163 @@ fn parseKey32(text: []const u8) ![32]u8 {
 
 fn parseShortId8(text: []const u8) ![8]u8 {
     var out: [8]u8 = @splat(0);
-    if (text.len == 0 or text.len > 16 or text.len % 2 != 0) return error.InvalidConfig;
+    if (text.len == 0) return out;
+    if (text.len > 16 or text.len % 2 != 0) return error.InvalidConfig;
     _ = try std.fmt.hexToBytes(out[0 .. text.len / 2], text);
     return out;
+}
+
+fn hasH2Alpn(alpn: []const []const u8) bool {
+    for (alpn) |a| {
+        if (std.mem.eql(u8, a, "h2")) return true;
+    }
+    return false;
+}
+
+fn buildTransportOptions(
+    tr: capability.Transport,
+    tc_opt: ?config.TransportConfig,
+    sec: capability.Security,
+    alpn: []const []const u8,
+) virm.transport.framing.TransportOptions {
+    const use_h2 = (tr == .h2 or tr == .grpc) or (tr == .xhttp and hasH2Alpn(alpn));
+    if (tc_opt) |tc| {
+        return .{
+            .type = tc.type,
+            .path = tc.path,
+            .host = tc.host,
+            .max_early_data = tc.max_early_data,
+            .early_data_header_name = tc.early_data_header_name,
+            .service_name = tc.service_name,
+            .mode = tc.mode,
+            .x_padding_bytes = tc.x_padding_bytes,
+            .use_h2 = use_h2,
+            .security = sec,
+        };
+    }
+    return .{
+        .type = tr,
+        .use_h2 = use_h2,
+        .security = sec,
+    };
+}
+
+fn buildVlessOutboundOptions(
+    cli_arena: std.mem.Allocator,
+    out: config.OutboundConfig,
+    direct_opts: DirectOptions,
+) !virm.adapter.vless.VlessOutboundOptions {
+    const srv_ep = try Endpoint.parse(out.server_addr.?);
+    const uuid = try virm.protocol.vless.parseUuidOrString(out.uuid.?);
+    const alpn = try buildAlpnSlices(cli_arena, out.tls.alpn);
+    const sec = out.effectiveSecurity();
+    const is_reality = sec == .reality;
+    const reality_opts: virm.adapter.vless.VlessOutboundRealityOptions = if (is_reality) .{
+        .enabled = true,
+        .public_key = try parseKey32(out.reality.public_key.?),
+        .short_id = if (out.reality.short_id) |sid| try parseShortId8(sid) else @splat(0),
+        .server_name = out.reality.server_name orelse "",
+        .fingerprint = if (std.mem.eql(u8, out.reality.fingerprint, "firefox")) .firefox else .chrome,
+    } else .{};
+    return .{
+        .server_addr = srv_ep,
+        .uuid = uuid,
+        .direct_opts = direct_opts,
+        .prefer_ipv6 = out.prefer_ipv6,
+        .vision = out.flow == .vision,
+        .transport = buildTransportOptions(out.effectiveTransport(), out.transport_config, sec, out.tls.alpn),
+        .tls = .{
+            .enabled = sec == .tls,
+            .sni = out.tls.sni,
+            .alpn_protocols = alpn,
+            .ca_bundle_path = out.tls.ca_path,
+        },
+        .reality = reality_opts,
+    };
+}
+
+fn buildVlessOutboundOptionsFromUri(
+    cli_arena: std.mem.Allocator,
+    uri_str: []const u8,
+) !virm.adapter.vless.VlessOutboundOptions {
+    const parsed = try virm.protocol.vless_uri.parse(cli_arena, uri_str);
+    const tr: capability.Transport = switch (parsed.transport) {
+        .raw => .raw,
+        .ws => .ws,
+        .httpupgrade => .httpupgrade,
+        .h2 => .h2,
+        .grpc => .grpc,
+        .xhttp => .xhttp,
+    };
+    const sec: capability.Security = switch (parsed.security) {
+        .none => .plain,
+        .tls => .tls,
+        .reality => .reality,
+    };
+    const flow: capability.Flow = if (parsed.flow) |f|
+        (if (std.mem.eql(u8, f, "xtls-rprx-vision") or std.mem.eql(u8, f, "vision")) .vision else .none)
+    else
+        .none;
+
+    try capability.validate(.{
+        .direction = .outbound,
+        .protocol = .vless,
+        .transport = tr,
+        .security = sec,
+        .flow = flow,
+        .network = if (flow == .vision) .tcp else .tcp_udp,
+    }, virm.compiledCapabilities());
+
+    const ep_str = if (std.mem.indexOfScalar(u8, parsed.host, ':') != null and parsed.host[0] != '[')
+        try std.fmt.allocPrint(cli_arena, "[{s}]:{d}", .{ parsed.host, parsed.port })
+    else
+        try std.fmt.allocPrint(cli_arena, "{s}:{d}", .{ parsed.host, parsed.port });
+    const srv_ep = try Endpoint.parse(ep_str);
+    const alpn = try buildAlpnSlices(cli_arena, parsed.alpn);
+
+    const use_h2 = (tr == .h2 or tr == .grpc) or (tr == .xhttp and hasH2Alpn(parsed.alpn));
+
+    const mode_str: ?[]const u8 = if (parsed.mode) |m| switch (m) {
+        .gun => "gun",
+        .multi => "multi",
+        .auto => "auto",
+        .stream_one => "stream-one",
+        .stream_up => "stream-up",
+        .packet_up => "packet-up",
+    } else null;
+
+    const reality_opts: virm.adapter.vless.VlessOutboundRealityOptions = if (sec == .reality) .{
+        .enabled = true,
+        .public_key = try parseKey32(parsed.pbk orelse return error.InvalidConfig),
+        .short_id = if (parsed.sid) |sid| try parseShortId8(sid) else @splat(0),
+        .server_name = parsed.sni orelse "",
+        .fingerprint = if (parsed.fp != null and std.mem.eql(u8, parsed.fp.?, "firefox")) .firefox else .chrome,
+    } else .{};
+
+    return .{
+        .server_addr = srv_ep,
+        .uuid = parsed.uuid,
+        .vision = flow == .vision,
+        .transport = .{
+            .type = tr,
+            .path = parsed.path orelse "/",
+            .host = parsed.host_header orelse parsed.authority orelse parsed.sni,
+            .max_early_data = parsed.ed orelse 0,
+            .service_name = parsed.service_name orelse "GunService",
+            .mode = mode_str,
+            .use_h2 = use_h2,
+            .security = sec,
+        },
+        .tls = .{
+            .enabled = sec == .tls,
+            .sni = parsed.sni orelse switch (srv_ep.addr) {
+                .domain => |d| d.slice(),
+                else => null,
+            },
+            .alpn_protocols = alpn,
+        },
+        .reality = reality_opts,
+    };
 }
 
 fn buildAlpnSlices(arena: std.mem.Allocator, alpn: []const []const u8) ![]const [:0]const u8 {
@@ -419,6 +596,7 @@ pub fn main(init: std.process.Init) !void {
 
     var config_path: ?[]const u8 = null;
     var xray_config_path: ?[]const u8 = null;
+    var vless_uri_str: ?[]const u8 = null;
     var control_socket_path: ?[]const u8 = null;
     var listen_str: []const u8 = "127.0.0.1:1080";
     var mode: Mode = .socks5;
@@ -433,6 +611,8 @@ pub fn main(init: std.process.Init) !void {
             config_path = try nextArg(args, &idx, arg);
         } else if (std.mem.eql(u8, arg, "--xray-config")) {
             xray_config_path = try nextArg(args, &idx, arg);
+        } else if (std.mem.eql(u8, arg, "--vless-uri")) {
+            vless_uri_str = try nextArg(args, &idx, arg);
         } else if (std.mem.eql(u8, arg, "--control-socket")) {
             control_socket_path = try nextArg(args, &idx, arg);
         } else if (std.mem.eql(u8, arg, "--listen") or std.mem.eql(u8, arg, "-l")) {
@@ -497,6 +677,20 @@ pub fn main(init: std.process.Init) !void {
         return error.InvalidArguments;
     }
 
+    if (vless_uri_str) |uri_str| {
+        const listen_ep = try Endpoint.parse(listen_str);
+        const listen_info = virm.adapter.l4_tcp.endpointToSockAddr(listen_ep) orelse return error.InvalidAddress;
+        const cfg = virm.WorkerConfig{
+            .budgets = RuntimeBudgets.fromProfile(profile),
+        };
+        const vless_opts = buildVlessOutboundOptionsFromUri(cli_arena, uri_str) catch |err| {
+            std.debug.print("VLESS URI error: {s}\n", .{@errorName(err)});
+            return err;
+        };
+        try runSocks5Vless(runtime_alloc, listen_str, listen_info, cfg, .{ .vless = vless_opts });
+        return;
+    }
+
     const active_cfg_path: ?[]const u8 = config_path orelse xray_config_path;
     const is_xray = xray_config_path != null;
 
@@ -535,6 +729,16 @@ pub fn main(init: std.process.Init) !void {
 
         switch (inb.protocol) {
             .socks5 => {
+                if (default_out) |out| {
+                    if (out.protocol == .vless) {
+                        const vless_opts = try buildVlessOutboundOptions(cli_arena, out, direct_opts);
+                        try runSocks5Vless(runtime_alloc, inb.listen, listen_info, cfg, .{
+                            .vless = vless_opts,
+                            .dns_config = dns_cfg,
+                        });
+                        return;
+                    }
+                }
                 const router = try buildRouter(cli_arena, snap.engine);
                 try runSocks5(runtime_alloc, inb.listen, listen_info, router, cfg, .{
                     .udp_enabled = inb.udp_enabled or inb.effectiveNetwork() == .tcp_udp,
@@ -548,31 +752,8 @@ pub fn main(init: std.process.Init) !void {
                 const target_ep = try Endpoint.parse(t_str);
                 if (default_out) |out| {
                     if (out.protocol == .vless) {
-                        const srv_ep = try Endpoint.parse(out.server_addr.?);
-                        const uuid = try virm.protocol.vless.parseUuidOrString(out.uuid.?);
-                        const alpn = try buildAlpnSlices(cli_arena, out.tls.alpn);
-                        const is_reality = out.effectiveSecurity() == .reality;
-                        const reality_opts: virm.adapter.vless.VlessOutboundRealityOptions = if (is_reality) .{
-                            .enabled = true,
-                            .public_key = try parseKey32(out.reality.public_key.?),
-                            .short_id = try parseShortId8(out.reality.short_id.?),
-                            .server_name = out.reality.server_name orelse "",
-                            .fingerprint = if (std.mem.eql(u8, out.reality.fingerprint, "firefox")) .firefox else .chrome,
-                        } else .{};
-                        try runVlessForward(runtime_alloc, inb.listen, listen_info, t_str, target_ep, cfg, .{
-                            .server_addr = srv_ep,
-                            .uuid = uuid,
-                            .direct_opts = direct_opts,
-                            .prefer_ipv6 = prefer_ipv6,
-                            .vision = out.flow == .vision,
-                            .tls = .{
-                                .enabled = out.effectiveSecurity() == .tls,
-                                .sni = out.tls.sni,
-                                .alpn_protocols = alpn,
-                                .ca_bundle_path = out.tls.ca_path,
-                            },
-                            .reality = reality_opts,
-                        });
+                        const vless_opts = try buildVlessOutboundOptions(cli_arena, out, direct_opts);
+                        try runVlessForward(runtime_alloc, inb.listen, listen_info, t_str, target_ep, cfg, vless_opts);
                         return;
                     }
                 }
@@ -643,6 +824,7 @@ pub fn main(init: std.process.Init) !void {
                 try runVlessInbound(runtime_alloc, init.io, inb.listen, listen_info, router, cfg, .{
                     .users = uuids,
                     .vision = inb.flow == .vision,
+                    .transport = buildTransportOptions(inb.effectiveTransport(), inb.transport_config, inb.effectiveSecurity(), inb.tls.alpn),
                     .tls = .{
                         .enabled = tls_enabled,
                         .cert_pem = cert_pem,

@@ -30,6 +30,7 @@ const XrayTlsSettings = struct {
     serverName: ?[]const u8 = null,
     alpn: []const []const u8 = &.{},
     allowInsecure: bool = false,
+    fingerprint: ?[]const u8 = null,
     certificates: []const XrayCertificate = &.{},
 };
 
@@ -49,6 +50,24 @@ const XrayHttpUpgradeSettings = struct {
     host: ?[]const u8 = null,
 };
 
+const XrayHttpSettings = struct {
+    path: ?[]const u8 = null,
+    host: []const []const u8 = &.{},
+};
+
+const XrayGrpcSettings = struct {
+    serviceName: ?[]const u8 = null,
+    multiMode: bool = false,
+    authority: ?[]const u8 = null,
+};
+
+const XrayXhttpSettings = struct {
+    path: ?[]const u8 = null,
+    host: ?[]const u8 = null,
+    mode: ?[]const u8 = null,
+    xPaddingBytes: ?[]const u8 = null,
+};
+
 const XraySockopt = struct {
     mark: ?u32 = null,
     interface: ?[]const u8 = null,
@@ -60,6 +79,10 @@ const XrayStreamSettings = struct {
     tlsSettings: ?XrayTlsSettings = null,
     wsSettings: ?XrayWsSettings = null,
     httpupgradeSettings: ?XrayHttpUpgradeSettings = null,
+    httpSettings: ?XrayHttpSettings = null,
+    grpcSettings: ?XrayGrpcSettings = null,
+    xhttpSettings: ?XrayXhttpSettings = null,
+    splithttpSettings: ?XrayXhttpSettings = null,
     sockopt: ?XraySockopt = null,
 };
 
@@ -388,6 +411,42 @@ fn parseStreamSettings(
         };
         try validateTransportConfig(tc);
         res.transport_config = tc;
+    } else if (std.mem.eql(u8, net_name, "h2") or std.mem.eql(u8, net_name, "http")) {
+        res.transport = .h2;
+        const hs = stream.httpSettings orelse XrayHttpSettings{};
+        const host = if (hs.host.len > 0) hs.host[0] else null;
+        const tc: config.TransportConfig = .{
+            .type = .h2,
+            .path = hs.path orelse "/",
+            .host = host,
+        };
+        try validateTransportConfig(tc);
+        res.transport_config = tc;
+    } else if (std.mem.eql(u8, net_name, "grpc")) {
+        res.transport = .grpc;
+        const gs = stream.grpcSettings orelse XrayGrpcSettings{};
+        const svc = gs.serviceName orelse "GunService";
+        const tc: config.TransportConfig = .{
+            .type = .grpc,
+            .path = "/",
+            .host = gs.authority,
+            .service_name = if (svc.len > 0) svc else "GunService",
+            .mode = if (gs.multiMode) "multi" else "gun",
+        };
+        try validateTransportConfig(tc);
+        res.transport_config = tc;
+    } else if (std.mem.eql(u8, net_name, "xhttp") or std.mem.eql(u8, net_name, "splithttp")) {
+        res.transport = .xhttp;
+        const xs = stream.xhttpSettings orelse stream.splithttpSettings orelse XrayXhttpSettings{};
+        const tc: config.TransportConfig = .{
+            .type = .xhttp,
+            .path = xs.path orelse "/",
+            .host = xs.host,
+            .mode = xs.mode,
+            .x_padding_bytes = xs.xPaddingBytes,
+        };
+        try validateTransportConfig(tc);
+        res.transport_config = tc;
     } else {
         return XrayError.UnsupportedXrayTransport;
     }
@@ -400,7 +459,7 @@ fn parseStreamSettings(
         const ts = stream.tlsSettings orelse XrayTlsSettings{};
         if (ts.allowInsecure) return XrayError.InvalidTlsSettings;
 
-        var tls: config.TlsConfig = .{ .enabled = true };
+        var tls: config.TlsConfig = .{ .enabled = true, .fingerprint = ts.fingerprint };
         if (ts.serverName) |sni| {
             if (sni.len == 0) return XrayError.InvalidTlsSettings;
             tls.sni = sni;
@@ -832,7 +891,18 @@ test "xray_import: fail-fast on unsupported transports, invalid encryption, and 
         \\  }]
         \\}
     ;
-    try std.testing.expectError(XrayError.UnsupportedXrayTransport, importFromJson(std.testing.allocator, grpc_json, caps));
+    try std.testing.expectError(capability.CapabilityError.TransportNotCompiled, importFromJson(std.testing.allocator, grpc_json, caps));
+
+    const unknown_transport_json =
+        \\{
+        \\  "outbounds": [{
+        \\    "tag": "p", "protocol": "vless",
+        \\    "settings": { "vnext": [{ "address": "1.2.3.4", "port": 443, "users": [{ "id": "alice", "encryption": "none" }] }] },
+        \\    "streamSettings": { "network": "kcp", "security": "tls" }
+        \\  }]
+        \\}
+    ;
+    try std.testing.expectError(XrayError.UnsupportedXrayTransport, importFromJson(std.testing.allocator, unknown_transport_json, caps));
 
     const missing_enc_json =
         \\{

@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const sys = @import("../platform/sys.zig");
 const address = @import("../core/address.zig");
 const user_registry = @import("../core/user_registry.zig");
@@ -18,6 +19,9 @@ const reality = @import("../security/reality.zig");
 const vision = @import("../protocol/vision.zig");
 const framing_mod = @import("../transport/framing.zig");
 const ws_mod = @import("../transport/ws.zig");
+const h2_mod = framing_mod.h2;
+const grpc_mod = framing_mod.grpc;
+const xhttp_mod = framing_mod.xhttp;
 
 pub const Worker = worker_mod.Worker;
 pub const WorkerConfig = worker_mod.WorkerConfig;
@@ -99,6 +103,7 @@ const SessionState = enum(u4) {
     transport_handshake,
     transport_101_flush,
     transport_reject,
+    xhttp_uplink,
     vless_request,
     dns_resolving,
     tcp_connecting,
@@ -146,14 +151,21 @@ pub const VlessServer = struct {
     session_gens: []u24,
     req_cmds: []vless_proto.Command,
     req_ports: []u16,
-    resp_buf: [][2 + ws_mod.MAX_HEADER_LEN]u8,
+    resp_buf: [][64]u8,
     resp_len: []u8,
     resp_off: []u8,
     framings: []framing_mod.TransportFraming,
-    ws_tx_hdr: [][ws_mod.MAX_HEADER_LEN]u8,
+    ws_tx_hdr: [][32]u8,
     ws_tx_hdr_len: []u8,
     ws_tx_hdr_off: []u8,
     ws_tx_rem: []u32,
+    tx_trailer_len: []u8,
+    tx_trailer_off: []u8,
+    xhttp_sessions: if (build_options.with_xhttp) ?xhttp_mod.XhttpSessionTable else void,
+    xhttp_parsers: if (build_options.with_xhttp) []xhttp_mod.ServerParser else void,
+    xhttp_uplink_slot: []?u32,
+    xhttp_uplink_gen: []u24,
+    xhttp_uplink_rem: []usize,
     hs_parsers: session_table.SessionTable(vless_proto.VlessRequestParser),
     hs_parser_slot: []u32,
     hs_parser_gen: []u24,
@@ -250,7 +262,7 @@ pub const VlessServer = struct {
         errdefer allocator.free(req_ports);
         @memset(req_ports, 0);
 
-        const resp_buf = try allocator.alloc([2 + ws_mod.MAX_HEADER_LEN]u8, cap);
+        const resp_buf = try allocator.alloc([64]u8, cap);
         errdefer allocator.free(resp_buf);
 
         const resp_len = try allocator.alloc(u8, cap);
@@ -262,17 +274,19 @@ pub const VlessServer = struct {
         @memset(resp_off, 0);
 
         var framings: []framing_mod.TransportFraming = &.{};
-        var ws_tx_hdr: [][ws_mod.MAX_HEADER_LEN]u8 = &.{};
+        var ws_tx_hdr: [][32]u8 = &.{};
         var ws_tx_hdr_len: []u8 = &.{};
         var ws_tx_hdr_off: []u8 = &.{};
         var ws_tx_rem: []u32 = &.{};
+        var tx_trailer_len: []u8 = &.{};
+        var tx_trailer_off: []u8 = &.{};
         if (opts.transport.type != .raw) {
             framings = try allocator.alloc(framing_mod.TransportFraming, cap);
             errdefer allocator.free(framings);
             @memset(framings, .raw);
 
-            if (opts.transport.type == .ws) {
-                ws_tx_hdr = try allocator.alloc([ws_mod.MAX_HEADER_LEN]u8, cap);
+            if (opts.transport.type != .httpupgrade) {
+                ws_tx_hdr = try allocator.alloc([32]u8, cap);
                 errdefer allocator.free(ws_tx_hdr);
                 ws_tx_hdr_len = try allocator.alloc(u8, cap);
                 errdefer allocator.free(ws_tx_hdr_len);
@@ -283,7 +297,35 @@ pub const VlessServer = struct {
                 ws_tx_rem = try allocator.alloc(u32, cap);
                 errdefer allocator.free(ws_tx_rem);
                 @memset(ws_tx_rem, 0);
+                tx_trailer_len = try allocator.alloc(u8, cap);
+                errdefer allocator.free(tx_trailer_len);
+                @memset(tx_trailer_len, 0);
+                tx_trailer_off = try allocator.alloc(u8, cap);
+                errdefer allocator.free(tx_trailer_off);
+                @memset(tx_trailer_off, 0);
             }
+        }
+
+        var xhttp_sessions: if (build_options.with_xhttp) ?xhttp_mod.XhttpSessionTable else void = if (build_options.with_xhttp) null else {};
+        var xhttp_parsers: if (build_options.with_xhttp) []xhttp_mod.ServerParser else void = if (build_options.with_xhttp) &.{} else {};
+        var xhttp_uplink_slot: []?u32 = &.{};
+        var xhttp_uplink_gen: []u24 = &.{};
+        var xhttp_uplink_rem: []usize = &.{};
+        if (build_options.with_xhttp and opts.transport.type == .xhttp) {
+            xhttp_sessions = try xhttp_mod.XhttpSessionTable.init(allocator, cap, 60_000_000_000);
+            errdefer if (xhttp_sessions) |*xt| xt.deinit();
+            xhttp_parsers = try allocator.alloc(xhttp_mod.ServerParser, cap);
+            errdefer allocator.free(xhttp_parsers);
+            @memset(xhttp_parsers, xhttp_mod.ServerParser.init());
+            xhttp_uplink_slot = try allocator.alloc(?u32, cap);
+            errdefer allocator.free(xhttp_uplink_slot);
+            @memset(xhttp_uplink_slot, null);
+            xhttp_uplink_gen = try allocator.alloc(u24, cap);
+            errdefer allocator.free(xhttp_uplink_gen);
+            @memset(xhttp_uplink_gen, 0);
+            xhttp_uplink_rem = try allocator.alloc(usize, cap);
+            errdefer allocator.free(xhttp_uplink_rem);
+            @memset(xhttp_uplink_rem, 0);
         }
 
         var hs_parsers = try session_table.SessionTable(vless_proto.VlessRequestParser).init(allocator, cfg.budgets.handshakes);
@@ -342,6 +384,13 @@ pub const VlessServer = struct {
             .ws_tx_hdr_len = ws_tx_hdr_len,
             .ws_tx_hdr_off = ws_tx_hdr_off,
             .ws_tx_rem = ws_tx_rem,
+            .tx_trailer_len = tx_trailer_len,
+            .tx_trailer_off = tx_trailer_off,
+            .xhttp_sessions = xhttp_sessions,
+            .xhttp_parsers = xhttp_parsers,
+            .xhttp_uplink_slot = xhttp_uplink_slot,
+            .xhttp_uplink_gen = xhttp_uplink_gen,
+            .xhttp_uplink_rem = xhttp_uplink_rem,
             .hs_parsers = hs_parsers,
             .hs_parser_slot = hs_parser_slot,
             .hs_parser_gen = hs_parser_gen,
@@ -374,8 +423,17 @@ pub const VlessServer = struct {
         self.allocator.free(self.resp_off);
         self.allocator.free(self.resp_len);
         self.allocator.free(self.resp_buf);
+        if (build_options.with_xhttp and self.opts.transport.type == .xhttp) {
+            if (self.xhttp_sessions) |*xt| xt.deinit();
+            self.allocator.free(self.xhttp_uplink_rem);
+            self.allocator.free(self.xhttp_uplink_gen);
+            self.allocator.free(self.xhttp_uplink_slot);
+            self.allocator.free(self.xhttp_parsers);
+        }
         if (self.framings.len > 0) {
             if (self.ws_tx_hdr.len > 0) {
+                self.allocator.free(self.tx_trailer_off);
+                self.allocator.free(self.tx_trailer_len);
                 self.allocator.free(self.ws_tx_rem);
                 self.allocator.free(self.ws_tx_hdr_off);
                 self.allocator.free(self.ws_tx_hdr_len);
@@ -442,6 +500,12 @@ pub const VlessServer = struct {
             const n = resolver.expireTimeouts(now_ms, &results);
             if (n > 0) self.processDnsResults(w, results[0..n], now_ms);
         }
+        if (build_options.with_xhttp) {
+            if (self.xhttp_sessions) |*xt| {
+                const now_ns: u64 = @as(u64, @intCast(@max(0, now_ms))) * 1_000_000;
+                _ = xt.evictExpired(now_ns);
+            }
+        }
 
         // Sweep sessions that Worker expired via deadlines so TLS/UDP slots are never leaked.
         for (self.states, 0..) |st, idx| {
@@ -483,6 +547,14 @@ pub const VlessServer = struct {
             self.ws_tx_hdr_len[slot] = 0;
             self.ws_tx_hdr_off[slot] = 0;
             self.ws_tx_rem[slot] = 0;
+            self.tx_trailer_len[slot] = 0;
+            self.tx_trailer_off[slot] = 0;
+        }
+        if (build_options.with_xhttp and self.opts.transport.type == .xhttp) {
+            self.xhttp_parsers[slot] = xhttp_mod.ServerParser.init();
+            self.xhttp_uplink_slot[slot] = null;
+            self.xhttp_uplink_gen[slot] = 0;
+            self.xhttp_uplink_rem[slot] = 0;
         }
         if (self.vision_active.len > 0) {
             self.vision_active[slot] = false;
@@ -544,6 +616,7 @@ pub const VlessServer = struct {
             .transport_handshake => self.driveTransportHandshake(w, slot, gen, ev.eof, now_ms),
             .transport_101_flush => self.flushTransport101(w, slot, gen, now_ms),
             .transport_reject => self.flushTransportReject(w, slot, gen),
+            .xhttp_uplink => self.driveXhttpUplink(w, slot, gen, ev.eof, now_ms),
             .vless_request => self.readVlessRequest(w, slot, gen, ev.eof, now_ms),
             .sending_response => self.flushTlsResponse(w, slot, gen, now_ms),
             .relay_framed_tcp => self.handleTlsRelayClientEvent(w, slot, gen, ev, now_ms),
@@ -922,6 +995,20 @@ pub const VlessServer = struct {
                 self.abortSession(w, slot, gen);
                 return;
             };
+            if (build_options.with_xhttp and self.opts.transport.type == .xhttp) {
+                if (self.opts.transport.mode) |m| {
+                    if (std.mem.eql(u8, m, "packet-up") or std.mem.eql(u8, m, "stream-up")) {
+                        self.handleXhttpSplitHandshake(w, slot, gen, hs, buf[0..n], now_ms);
+                        return;
+                    }
+                }
+                if (framing_mod.has_h2 and framing.* == .xhttp and framing.xhttp == .h1 and n >= 4 and std.mem.eql(u8, buf[0..4], "PRI ")) {
+                    framing.* = .{ .xhttp = .{ .h2 = .{
+                        .role = .server,
+                        .conn = h2_mod.H2Connection.init(.server),
+                    } } };
+                }
+            }
             switch (framing.feedHandshake(buf[0..n], self.opts.transport, &resp_tmp, &ed_tmp)) {
                 .need_more => continue,
                 .err => {
@@ -963,7 +1050,7 @@ pub const VlessServer = struct {
 
                     const leftover = buf[d.consumed..n];
                     if (leftover.len > 0) {
-                        if (framing.* == .ws) {
+                        if (framing.isFramed()) {
                             if (self.feedWsVlessBytes(w, slot, gen, leftover, now_ms)) |finished| {
                                 if (finished) return;
                             } else {
@@ -1200,7 +1287,7 @@ pub const VlessServer = struct {
                 },
             };
 
-            if (framing.* == .ws) {
+            if (framing.isFramed()) {
                 if (self.feedWsVlessBytes(w, slot, gen, buf[0..n], now_ms)) |finished| {
                     if (finished) return;
                 } else {
@@ -1356,7 +1443,7 @@ pub const VlessServer = struct {
             break :blk if (hs) |h| h.reply_offset < h.reply_len else false;
         } else false;
 
-        if (layer == .plain and self.opts.transport.type != .ws and !has_pending_101) {
+        if (layer == .plain and !self.getFraming(slot).isFramed() and !has_pending_101) {
             self.states[slot] = if (self.req_cmds[slot] == .udp) .relay_udp else .relay_plain_tcp;
             w.startReplyFlushWithHandler(slot, gen, &resp, now_ms, self);
             return;
@@ -1382,7 +1469,7 @@ pub const VlessServer = struct {
             self.abortSession(w, slot, gen);
             return;
         };
-        if (framing.* != .ws) {
+        if (framed_resp.ptr != &self.resp_buf[slot]) {
             @memcpy(self.resp_buf[slot][0..framed_resp.len], framed_resp);
         }
         self.resp_len[slot] = @intCast(framed_resp.len);
@@ -1472,6 +1559,16 @@ pub const VlessServer = struct {
             const out = duplex_pump.pumpWrite(sys, s.target_fd, .client_to_target, &s.lifecycle, &w.pool);
             self.applyTlsTargetWriteOutcome(w, slot, gen, out, now_ms);
         }
+        if (layer != .plain and w.sessions.get(slot, gen) != null and self.states[slot] == .relay_framed_tcp) {
+            self.handleTlsRelayClientEvent(w, slot, gen, .{
+                .fd = s.client_fd,
+                .token = .{ .kind = .tcp_session, .role = .client, .gen = gen, .slot = slot },
+                .readable = true,
+                .writable = false,
+                .eof = false,
+                .err = false,
+            }, now_ms);
+        }
     }
 
     fn handleTlsRelayClientEvent(
@@ -1501,7 +1598,7 @@ pub const VlessServer = struct {
                             self.vision_detectors[slot].feed(w.pool.slice(handle)[0..n]) == .switch_to_bypass_direct
                         else
                             false;
-                        if (framing.* != .ws) {
+                        if (!framing.isFramed()) {
                             const act = s.lifecycle.onDataRead(.client_to_target, handle, n) catch {
                                 w.pool.release(handle) catch {};
                                 self.abortSession(w, slot, gen);
@@ -1718,18 +1815,44 @@ pub const VlessServer = struct {
         const s = w.sessions.get(slot, gen) orelse return;
         const layer = self.getSecurityLayer(slot);
         const pool = self.secPoolPtr();
-        const is_ws = self.opts.transport.type == .ws;
+        const framing = self.getFraming(slot);
+        const is_framed = framing.isFramed();
         const d_idx = @backingInt(tcp_lifecycle.Direction.target_to_client);
 
-        while (s.lifecycle.queues[d_idx].peek(&w.pool)) |slice| {
-            if (is_ws) {
+        while (true) {
+            if (is_framed and self.tx_trailer_off[slot] < self.tx_trailer_len[slot]) {
+                const wr = layer.write(pool, s.client_fd, "\r\n"[self.tx_trailer_off[slot]..self.tx_trailer_len[slot]]) catch {
+                    self.abortSession(w, slot, gen);
+                    return;
+                };
+                switch (wr) {
+                    .written => |n| {
+                        self.tx_trailer_off[slot] += @intCast(n);
+                        if (self.tx_trailer_off[slot] < self.tx_trailer_len[slot]) continue;
+                        self.tx_trailer_len[slot] = 0;
+                        self.tx_trailer_off[slot] = 0;
+                    },
+                    .want_write => {
+                        w.setInterest(slot, gen, .client, .{ .read = s.client_interest.read, .write = true });
+                        return;
+                    },
+                    .want_read => {
+                        w.setInterest(slot, gen, .client, .{ .read = true, .write = s.client_interest.write });
+                        return;
+                    },
+                }
+            }
+
+            const slice = s.lifecycle.queues[d_idx].peek(&w.pool) orelse break;
+            if (is_framed) {
                 if (self.ws_tx_rem[slot] == 0) {
-                    const hlen = ws_mod.encodeFrameHeader(&self.ws_tx_hdr[slot], true, .binary, slice.len, null) catch {
+                    const hdr_len = encodeServerFrameHeader(framing, &self.ws_tx_hdr[slot], slice.len, &self.tx_trailer_len[slot]) catch {
                         self.abortSession(w, slot, gen);
                         return;
                     };
-                    self.ws_tx_hdr_len[slot] = @intCast(hlen);
+                    self.ws_tx_hdr_len[slot] = @intCast(hdr_len);
                     self.ws_tx_hdr_off[slot] = 0;
+                    self.tx_trailer_off[slot] = 0;
                     self.ws_tx_rem[slot] = @intCast(slice.len);
                 }
                 while (self.ws_tx_hdr_off[slot] < self.ws_tx_hdr_len[slot]) {
@@ -1751,7 +1874,7 @@ pub const VlessServer = struct {
                 }
             }
 
-            const to_write = if (is_ws) slice[0..@min(slice.len, self.ws_tx_rem[slot])] else slice;
+            const to_write = if (is_framed) slice[0..@min(slice.len, self.ws_tx_rem[slot])] else slice;
             const switch_vision = if (self.vision_active.len > 0 and self.vision_active[slot] and !self.vision_bypass[slot])
                 self.vision_detectors[slot].feed(to_write) == .switch_to_bypass_direct
             else
@@ -1769,7 +1892,7 @@ pub const VlessServer = struct {
                     if (s.user_record) |rec| {
                         _ = rec.bytes_down.fetchAdd(n, .monotonic);
                     }
-                    if (is_ws) self.ws_tx_rem[slot] -= @intCast(n);
+                    if (is_framed) self.ws_tx_rem[slot] -= @intCast(n);
                     const res = s.lifecycle.onDestWrite(.target_to_client, n) catch {
                         self.abortSession(w, slot, gen);
                         return;
@@ -1803,6 +1926,246 @@ pub const VlessServer = struct {
             }
         }
         w.setInterest(slot, gen, .client, .{ .read = s.client_interest.read, .write = false });
+    }
+
+    fn encodeServerFrameHeader(
+        framing: *const framing_mod.TransportFraming,
+        out: *[32]u8,
+        payload_len: usize,
+        trailer_len_out: *u8,
+    ) !usize {
+        trailer_len_out.* = 0;
+        return switch (framing.*) {
+            .ws => ws_mod.encodeFrameHeader(out, true, .binary, payload_len, null),
+            .h2 => |s| if (framing_mod.has_h2) blk: {
+                const hdr = h2_mod.FrameHeader{
+                    .length = @intCast(payload_len),
+                    .frame_type = .data,
+                    .flags = h2_mod.Flags.NONE,
+                    .stream_id = s.stream_id,
+                };
+                hdr.encode(out[0..h2_mod.FRAME_HEADER_LEN]);
+                break :blk h2_mod.FRAME_HEADER_LEN;
+            } else error.TransportNotCompiled,
+            .grpc => |s| if (framing_mod.has_grpc) blk: {
+                var varint_buf: [5]u8 = undefined;
+                var rem = payload_len;
+                var vlen: usize = 0;
+                while (rem >= 0x80) {
+                    varint_buf[vlen] = @as(u8, @intCast(rem & 0x7f)) | 0x80;
+                    rem >>= 7;
+                    vlen += 1;
+                }
+                varint_buf[vlen] = @intCast(rem);
+                vlen += 1;
+                const grpc_msg_len = 1 + vlen + payload_len;
+                const h2_payload_len = grpc_mod.GRPC_FRAME_HEADER_LEN + grpc_msg_len;
+                const h2_hdr = h2_mod.FrameHeader{
+                    .length = @intCast(h2_payload_len),
+                    .frame_type = .data,
+                    .flags = h2_mod.Flags.NONE,
+                    .stream_id = s.stream_id,
+                };
+                h2_hdr.encode(out[0..h2_mod.FRAME_HEADER_LEN]);
+                var pos: usize = h2_mod.FRAME_HEADER_LEN;
+                out[pos] = 0x00;
+                std.mem.writeInt(u32, out[pos + 1 ..][0..4], @intCast(grpc_msg_len), .big);
+                pos += 5;
+                out[pos] = 0x0A;
+                pos += 1;
+                @memcpy(out[pos .. pos + vlen], varint_buf[0..vlen]);
+                pos += vlen;
+                break :blk pos;
+            } else error.TransportNotCompiled,
+            .xhttp => |s| if (framing_mod.has_xhttp) switch (s) {
+                .h1 => blk: {
+                    const slice = std.fmt.bufPrint(out, "{x}\r\n", .{payload_len}) catch return error.BufferTooSmall;
+                    trailer_len_out.* = 2;
+                    break :blk slice.len;
+                },
+                .h2 => |st| if (framing_mod.has_h2) blk: {
+                    const hdr = h2_mod.FrameHeader{
+                        .length = @intCast(payload_len),
+                        .frame_type = .data,
+                        .flags = h2_mod.Flags.NONE,
+                        .stream_id = st.stream_id,
+                    };
+                    hdr.encode(out[0..h2_mod.FRAME_HEADER_LEN]);
+                    break :blk h2_mod.FRAME_HEADER_LEN;
+                } else error.TransportNotCompiled,
+            } else error.TransportNotCompiled,
+            .raw, .httpupgrade => 0,
+        };
+    }
+
+    fn handleXhttpSplitHandshake(
+        self: *VlessServer,
+        w: *Worker,
+        slot: u32,
+        gen: u24,
+        hs: anytype,
+        data: []const u8,
+        now_ms: i64,
+    ) void {
+        if (!build_options.with_xhttp) return;
+        const s = w.sessions.get(slot, gen) orelse return;
+        const layer = self.getSecurityLayer(slot);
+        const xmode: xhttp_mod.Mode = if (self.opts.transport.mode) |m|
+            (if (std.mem.eql(u8, m, "packet-up")) .packet_up else .stream_up)
+        else
+            .packet_up;
+        var resp_tmp: [256]u8 = undefined;
+        const now_ns: u64 = @as(u64, @intCast(@max(0, now_ms))) * 1_000_000;
+
+        switch (self.xhttp_parsers[slot].feed(data, self.opts.transport.path, self.opts.transport.host, xmode)) {
+            .need_more => return,
+            .reject => |st| {
+                const r = xhttp_mod.rejectResponse(st);
+                @memcpy(hs.reply_buf[0..r.len], r);
+                hs.reply_len = @intCast(r.len);
+                hs.reply_offset = 0;
+                self.states[slot] = .transport_reject;
+                self.flushTransportReject(w, slot, gen);
+                return;
+            },
+            .done => |info| {
+                const sid = info.sessionId() orelse {
+                    self.abortSession(w, slot, gen);
+                    return;
+                };
+                if (info.method == .get) {
+                    const packed_id = (@as(u64, gen) << 32) | @as(u64, slot);
+                    _ = self.xhttp_sessions.?.createOrBindDownlink(sid, packed_id, now_ns) catch {
+                        self.abortSession(w, slot, gen);
+                        return;
+                    };
+                    const r = xhttp_mod.buildStreamResponse(&resp_tmp, true) catch {
+                        self.abortSession(w, slot, gen);
+                        return;
+                    };
+                    @memcpy(hs.reply_buf[0..r.len], r);
+                    hs.reply_len = @intCast(r.len);
+                    hs.reply_offset = 0;
+                    while (hs.reply_offset < hs.reply_len) {
+                        const wr = layer.write(self.secPoolPtr(), s.client_fd, hs.reply_buf[hs.reply_offset..hs.reply_len]) catch {
+                            self.abortSession(w, slot, gen);
+                            return;
+                        };
+                        switch (wr) {
+                            .written => |wn| hs.reply_offset += wn,
+                            .want_write, .want_read => break,
+                        }
+                    }
+                    if (hs.reply_offset < hs.reply_len) {
+                        self.states[slot] = .transport_101_flush;
+                        w.setInterest(slot, gen, .client, .{ .read = false, .write = true });
+                    } else {
+                        self.states[slot] = .vless_request;
+                        w.setInterest(slot, gen, .client, .{ .read = true, .write = false });
+                    }
+                } else {
+                    const entry = self.xhttp_sessions.?.get(sid, now_ns) orelse {
+                        self.abortSession(w, slot, gen);
+                        return;
+                    };
+                    if (info.seq) |seq| {
+                        _ = self.xhttp_sessions.?.acceptSequence(sid, seq, now_ns) catch {
+                            self.abortSession(w, slot, gen);
+                            return;
+                        };
+                    }
+                    const dl_slot: u32 = @truncate(entry.downlink_id);
+                    const dl_gen: u24 = @truncate(entry.downlink_id >> 32);
+                    self.xhttp_uplink_slot[slot] = dl_slot;
+                    self.xhttp_uplink_gen[slot] = dl_gen;
+                    self.xhttp_uplink_rem[slot] = info.content_length orelse 0;
+                    self.states[slot] = .xhttp_uplink;
+
+                    const body = data[info.consumed..];
+                    self.consumeXhttpUplinkBytes(w, slot, gen, body, now_ms);
+                }
+            },
+        }
+    }
+
+    fn driveXhttpUplink(self: *VlessServer, w: *Worker, slot: u32, gen: u24, eof_hint: bool, now_ms: i64) void {
+        if (!build_options.with_xhttp) return;
+        const s = w.sessions.get(slot, gen) orelse return;
+        const layer = self.getSecurityLayer(slot);
+        var buf: [2048]u8 = undefined;
+        while (true) {
+            const r = layer.read(self.secPoolPtr(), s.client_fd, &buf) catch {
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            switch (r) {
+                .data => |len| {
+                    self.consumeXhttpUplinkBytes(w, slot, gen, buf[0..len], now_ms);
+                    if (w.sessions.get(slot, gen) == null or self.states[slot] != .xhttp_uplink) return;
+                },
+                .eof => {
+                    self.abortSession(w, slot, gen);
+                    return;
+                },
+                .want_read => {
+                    if (eof_hint) {
+                        self.abortSession(w, slot, gen);
+                        return;
+                    }
+                    w.setInterest(slot, gen, .client, .{ .read = true, .write = false });
+                    return;
+                },
+                .want_write => {
+                    w.setInterest(slot, gen, .client, .{ .read = false, .write = true });
+                    return;
+                },
+            }
+        }
+    }
+
+    fn consumeXhttpUplinkBytes(self: *VlessServer, w: *Worker, slot: u32, gen: u24, bytes: []const u8, now_ms: i64) void {
+        if (!build_options.with_xhttp) return;
+        const s = w.sessions.get(slot, gen) orelse return;
+        const dl_slot = self.xhttp_uplink_slot[slot] orelse {
+            self.abortSession(w, slot, gen);
+            return;
+        };
+        const dl_gen = self.xhttp_uplink_gen[slot];
+        const take = @min(bytes.len, self.xhttp_uplink_rem[slot]);
+        if (take > 0) {
+            self.xhttp_uplink_rem[slot] -= take;
+            if (w.sessions.get(dl_slot, dl_gen)) |dl_s| {
+                if (self.states[dl_slot] == .vless_request) {
+                    _ = self.feedVlessBytes(w, dl_slot, dl_gen, bytes[0..take], now_ms);
+                } else if (self.states[dl_slot] == .tcp_connecting or self.states[dl_slot] == .sending_response) {
+                    _ = self.appendPending(w, dl_slot, dl_gen, bytes[0..take]);
+                } else if (self.states[dl_slot] == .relay_framed_tcp and dl_s.target_fd != sys.invalid_fd) {
+                    const h2 = w.pool.acquire() orelse {
+                        self.abortSession(w, slot, gen);
+                        return;
+                    };
+                    @memcpy(w.pool.slice(h2)[0..take], bytes[0..take]);
+                    _ = dl_s.lifecycle.onDataRead(.client_to_target, h2, take) catch {
+                        w.pool.release(h2) catch {};
+                        self.abortSession(w, dl_slot, dl_gen);
+                        self.abortSession(w, slot, gen);
+                        return;
+                    };
+                    const out = duplex_pump.pumpWrite(sys, dl_s.target_fd, .client_to_target, &dl_s.lifecycle, &w.pool);
+                    self.applyTlsTargetWriteOutcome(w, dl_slot, dl_gen, out, now_ms);
+                }
+            }
+        }
+        if (self.xhttp_uplink_rem[slot] == 0) {
+            const layer = self.getSecurityLayer(slot);
+            var resp_buf: [128]u8 = undefined;
+            const r = xhttp_mod.buildStreamResponse(&resp_buf, false) catch {
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            _ = layer.write(self.secPoolPtr(), s.client_fd, r) catch {};
+            self.abortSession(w, slot, gen);
+        }
     }
 
     fn applyTlsTargetWriteOutcome(
@@ -2124,7 +2487,14 @@ pub const OutboundState = enum {
     closed,
 };
 
-/// Non-blocking VLESS v0 outbound connection state machine (Raw, HTTPUpgrade, WS; Plain or TLS).
+pub const VlessRespState = enum(u2) {
+    version,
+    addons_len,
+    addons,
+    done,
+};
+
+/// Non-blocking VLESS v0 outbound connection state machine (Raw, HTTPUpgrade, WS, H2, gRPC, XHTTP; Plain, TLS, or REALITY).
 pub const VlessOutboundConn = struct {
     fd: sys.Fd = sys.invalid_fd,
     interest: poller_mod.Interest = .{},
@@ -2134,23 +2504,31 @@ pub const VlessOutboundConn = struct {
     framing: framing_mod.TransportFraming = .raw,
     transport_opts: framing_mod.TransportOptions = .{},
     state: OutboundState = .idle,
-    hs_buf: [1024]u8 = undefined,
+    hs_buf: [2048]u8 = undefined,
     hs_len: usize = 0,
     hs_off: usize = 0,
-    req_buf: [vless_proto.MAX_REQUEST_LEN + ws_mod.MAX_HEADER_LEN]u8 = undefined,
+    req_buf: [vless_proto.MAX_REQUEST_LEN + 64]u8 = undefined,
     req_len: usize = 0,
     req_off: usize = 0,
     resp_buf: [2]u8 = undefined,
     resp_len: usize = 0,
-    pending_buf: [4096]u8 = undefined,
+    vless_resp_state: VlessRespState = .version,
+    vless_addons_rem: u8 = 0,
+    pending_buf: [16384 + 64]u8 = undefined,
     pending_off: usize = 0,
     pending_len: usize = 0,
-    ws_tx_hdr: [ws_mod.MAX_HEADER_LEN]u8 = undefined,
-    ws_tx_hdr_len: u8 = 0,
-    ws_tx_hdr_off: u8 = 0,
-    ws_tx_mask: [4]u8 = .{ 0, 0, 0, 0 },
-    ws_tx_mask_off: u2 = 0,
-    ws_tx_rem: usize = 0,
+    decoded_buf: [16384]u8 = undefined,
+    decoded_off: usize = 0,
+    decoded_len: usize = 0,
+    tx_buf: [16384 + 64]u8 = undefined,
+    tx_len: usize = 0,
+    tx_off: usize = 0,
+    tx_src_len: usize = 0,
+    xhttp_packet_up: bool = false,
+    xhttp_sid: [36]u8 = undefined,
+    xhttp_seq: u64 = 0,
+    xhttp_srv_addr: address.Endpoint = undefined,
+    xhttp_prev_uplink_fd: sys.Fd = sys.invalid_fd,
 
     pub fn startConnect(
         self: *VlessOutboundConn,
@@ -2162,15 +2540,44 @@ pub const VlessOutboundConn = struct {
         opts: VlessOutboundOptions,
     ) !void {
         const srv_info = l4_tcp.endpointToSockAddr(opts.server_addr) orelse return VlessAdapterError.InvalidServerAddress;
-        self.transport_opts = opts.transport;
-        self.framing = framing_mod.TransportFraming.init(.client, opts.transport);
+        var eff_transport = opts.transport;
+        if (eff_transport.type == .xhttp and !eff_transport.use_h2) {
+            for (opts.tls.alpn_protocols) |a| {
+                if (std.mem.eql(u8, a, "h2")) {
+                    eff_transport.use_h2 = true;
+                    break;
+                }
+            }
+        }
+        if (eff_transport.security == .plain) {
+            if (opts.reality.enabled) {
+                eff_transport.security = .reality;
+            } else if (opts.tls.enabled) {
+                eff_transport.security = .tls;
+            }
+        }
+        if (eff_transport.host == null) {
+            eff_transport.host = opts.tls.sni orelse (if (opts.reality.server_name.len > 0) opts.reality.server_name else switch (opts.server_addr.addr) {
+                .domain => |d| d.slice(),
+                else => "localhost",
+            });
+        }
+        self.transport_opts = eff_transport;
+        self.framing = framing_mod.TransportFraming.init(.client, eff_transport);
         self.hs_len = 0;
         self.hs_off = 0;
         self.pending_off = 0;
         self.pending_len = 0;
-        self.ws_tx_hdr_len = 0;
-        self.ws_tx_hdr_off = 0;
-        self.ws_tx_rem = 0;
+        self.decoded_off = 0;
+        self.decoded_len = 0;
+        self.tx_len = 0;
+        self.tx_off = 0;
+        self.tx_src_len = 0;
+        self.vless_resp_state = .version;
+        self.vless_addons_rem = 0;
+        self.xhttp_packet_up = false;
+        self.xhttp_seq = 0;
+        self.xhttp_srv_addr = opts.server_addr;
         self.vision_active = opts.vision;
         self.vision_detector = .{};
 
@@ -2192,32 +2599,48 @@ pub const VlessOutboundConn = struct {
         });
 
         var early_data: []const u8 = &.{};
-        if (opts.transport.type == .ws and opts.transport.max_early_data > 0 and req_slice.len <= opts.transport.max_early_data) {
+        const is_ws_ed = (eff_transport.type == .ws and eff_transport.max_early_data > 0 and req_slice.len <= eff_transport.max_early_data);
+        if (is_ws_ed) {
             early_data = req_slice;
-            self.req_len = 0;
-            self.req_off = 0;
-        } else if (opts.transport.type == .ws) {
-            const framed = try self.framing.encodeWrite(req_slice, &self.req_buf);
-            self.req_len = framed.len;
-            self.req_off = 0;
-        } else {
+        }
+
+        if (build_options.with_xhttp and eff_transport.type == .xhttp and eff_transport.mode != null and std.mem.eql(u8, eff_transport.mode.?, "packet-up")) {
+            self.xhttp_packet_up = true;
+            _ = try xhttp_mod.generateSessionId(&self.xhttp_sid);
+            const xopts = xhttp_mod.Options{
+                .mode = .packet_up,
+                .path = eff_transport.path,
+                .host = eff_transport.host,
+                .padding = .{ .min = 0, .max = 0 },
+            };
+            const hs_slice = try xhttp_mod.buildDownlinkRequest(&self.hs_buf, xopts, &self.xhttp_sid);
+            self.hs_len = hs_slice.len;
             @memcpy(self.req_buf[0..req_slice.len], req_slice);
             self.req_len = req_slice.len;
             self.req_off = 0;
+        } else {
+            if (eff_transport.type != .raw) {
+                const hs_slice = try self.framing.buildClientHandshake(eff_transport, early_data, &self.hs_buf);
+                self.hs_len = hs_slice.len;
+            }
+
+            if (is_ws_ed) {
+                self.req_len = 0;
+                self.req_off = 0;
+            } else if (self.framing.isFramed()) {
+                const framed = try self.framing.encodeWrite(req_slice, &self.req_buf);
+                if (framed.ptr != &self.req_buf) {
+                    @memcpy(self.req_buf[0..framed.len], framed);
+                }
+                self.req_len = framed.len;
+                self.req_off = 0;
+            } else {
+                @memcpy(self.req_buf[0..req_slice.len], req_slice);
+                self.req_len = req_slice.len;
+                self.req_off = 0;
+            }
         }
         self.resp_len = 0;
-
-        if (opts.transport.type != .raw) {
-            var eff_opts = opts.transport;
-            if (eff_opts.host == null) {
-                eff_opts.host = opts.tls.sni orelse switch (opts.server_addr.addr) {
-                    .domain => |d| d.slice(),
-                    else => "localhost",
-                };
-            }
-            const hs_slice = try self.framing.buildClientHandshake(eff_opts, early_data, &self.hs_buf);
-            self.hs_len = hs_slice.len;
-        }
 
         const fd = try sys.createNonBlockingTcpSocket(srv_info.family);
         errdefer sys.closeSocket(fd);
@@ -2237,6 +2660,10 @@ pub const VlessOutboundConn = struct {
     }
 
     pub fn deinit(self: *VlessOutboundConn, pool: ?*SecurityPool, poller: *poller_mod.Poller) void {
+        if (self.xhttp_prev_uplink_fd != sys.invalid_fd) {
+            sys.closeSocket(self.xhttp_prev_uplink_fd);
+            self.xhttp_prev_uplink_fd = sys.invalid_fd;
+        }
         if (self.sec == .tls or self.sec == .reality) {
             if (pool) |p| self.sec.deinit(p);
             self.sec = .plain;
@@ -2281,10 +2708,6 @@ pub const VlessOutboundConn = struct {
                 try self.driveSendReq(pool, poller, token);
                 return self.state;
             },
-            .reading_resp => {
-                try self.driveReadResp(pool, poller, token);
-                return self.state;
-            },
             .closing_tls => {
                 _ = try self.stepClose(pool, poller, token, now_ms);
                 return self.state;
@@ -2293,36 +2716,91 @@ pub const VlessOutboundConn = struct {
         }
     }
 
+    fn stripVlessRespHeader(self: *VlessOutboundConn, data: []const u8) ![]const u8 {
+        var i: usize = 0;
+        while (i < data.len and self.vless_resp_state != .done) : (i += 1) {
+            const b = data[i];
+            switch (self.vless_resp_state) {
+                .version => {
+                    if (b != 0x00) return error.InvalidVlessResponse;
+                    self.vless_resp_state = .addons_len;
+                },
+                .addons_len => {
+                    if (b == 0) {
+                        self.vless_resp_state = .done;
+                    } else {
+                        self.vless_addons_rem = b;
+                        self.vless_resp_state = .addons;
+                    }
+                },
+                .addons => {
+                    self.vless_addons_rem -= 1;
+                    if (self.vless_addons_rem == 0) {
+                        self.vless_resp_state = .done;
+                    }
+                },
+                .done => unreachable,
+            }
+        }
+        return data[i..];
+    }
+
     pub fn read(self: *VlessOutboundConn, pool: ?*SecurityPool, out: []u8) !security.ReadStep {
         const p: *SecurityPool = if (self.sec == .tls or self.sec == .reality) pool.? else undefined;
-        if (self.framing != .ws) {
-            if (self.pending_off < self.pending_len) {
+        if (self.decoded_off < self.decoded_len) {
+            const avail = self.decoded_len - self.decoded_off;
+            const take = @min(out.len, avail);
+            @memcpy(out[0..take], self.decoded_buf[self.decoded_off .. self.decoded_off + take]);
+            self.decoded_off += take;
+            if (self.decoded_off == self.decoded_len) {
+                self.decoded_off = 0;
+                self.decoded_len = 0;
+            }
+            return .{ .data = take };
+        }
+
+        if (!self.framing.isFramed()) {
+            while (self.pending_off < self.pending_len) {
                 const avail = self.pending_len - self.pending_off;
                 const take = @min(out.len, avail);
-                @memcpy(out[0..take], self.pending_buf[self.pending_off .. self.pending_off + take]);
+                const raw = self.pending_buf[self.pending_off .. self.pending_off + take];
                 self.pending_off += take;
                 if (self.pending_off == self.pending_len) {
                     self.pending_off = 0;
                     self.pending_len = 0;
                 }
-                return .{ .data = take };
-            }
-            const res = try self.sec.read(p, self.fd, out);
-            if (res == .data and self.state == .ready and self.vision_active and self.sec != .bypass_direct) {
-                if (self.vision_detector.feed(out[0..res.data]) == .switch_to_bypass_direct) {
-                    self.sec.deinit(p);
-                    self.sec = .bypass_direct;
+                const payload = try self.stripVlessRespHeader(raw);
+                if (payload.len > 0) {
+                    @memcpy(out[0..payload.len], payload);
+                    return .{ .data = payload.len };
                 }
             }
-            return res;
+            while (true) {
+                const res = try self.sec.read(p, self.fd, out);
+                switch (res) {
+                    .data => |n| {
+                        const payload = try self.stripVlessRespHeader(out[0..n]);
+                        if (payload.len == 0) continue;
+                        if (payload.ptr != out.ptr) {
+                            std.mem.copyForwards(u8, out[0..payload.len], payload);
+                        }
+                        if (self.state == .ready and self.vision_active and self.sec != .bypass_direct) {
+                            if (self.vision_detector.feed(out[0..payload.len]) == .switch_to_bypass_direct) {
+                                self.sec.deinit(p);
+                                self.sec = .bypass_direct;
+                            }
+                        }
+                        return .{ .data = payload.len };
+                    },
+                    else => return res,
+                }
+            }
         }
 
         while (true) {
             if (self.pending_off < self.pending_len) {
-                const avail = self.pending_len - self.pending_off;
-                const slice_len = @min(avail, out.len);
                 var pong_buf: [ws_mod.MAX_HEADER_LEN + ws_mod.MAX_CONTROL_PAYLOAD]u8 = undefined;
-                switch (self.framing.decodeRead(self.pending_buf[self.pending_off .. self.pending_off + slice_len], &pong_buf)) {
+                switch (self.framing.decodeRead(self.pending_buf[self.pending_off..self.pending_len], &pong_buf)) {
                     .need_more => |c| {
                         self.pending_off += c;
                         if (self.pending_off < self.pending_len) {
@@ -2334,10 +2812,28 @@ pub const VlessOutboundConn = struct {
                             self.pending_off = 0;
                             self.pending_len = 0;
                         }
+                        if (self.pending_len == self.pending_buf.len) return error.InvalidWsFrame;
+                        const rr = try self.sec.read(p, self.fd, self.pending_buf[self.pending_len..]);
+                        switch (rr) {
+                            .data => |n| self.pending_len += n,
+                            .eof => return .eof,
+                            .want_read => return .want_read,
+                            .want_write => return .want_write,
+                        }
                     },
-                    .pong_ignored => |c| self.pending_off += c,
+                    .pong_ignored => |c| {
+                        self.pending_off += c;
+                        if (self.pending_off == self.pending_len) {
+                            self.pending_off = 0;
+                            self.pending_len = 0;
+                        }
+                    },
                     .send_pong => |pong| {
                         self.pending_off += pong.consumed;
+                        if (self.pending_off == self.pending_len) {
+                            self.pending_off = 0;
+                            self.pending_len = 0;
+                        }
                         _ = self.sec.write(p, self.fd, pong.frame) catch {};
                     },
                     .close => |c| {
@@ -2351,9 +2847,18 @@ pub const VlessOutboundConn = struct {
                             self.pending_off = 0;
                             self.pending_len = 0;
                         }
-                        if (d.payload.len > 0) {
-                            @memcpy(out[0..d.payload.len], d.payload);
-                            return .{ .data = d.payload.len };
+                        const payload = try self.stripVlessRespHeader(d.payload);
+                        if (payload.len > 0) {
+                            if (payload.len <= out.len) {
+                                @memcpy(out[0..payload.len], payload);
+                                return .{ .data = payload.len };
+                            }
+                            @memcpy(out, payload[0..out.len]);
+                            const rem = payload.len - out.len;
+                            @memcpy(self.decoded_buf[0..rem], payload[out.len..]);
+                            self.decoded_off = 0;
+                            self.decoded_len = rem;
+                            return .{ .data = out.len };
                         }
                     },
                 }
@@ -2375,7 +2880,12 @@ pub const VlessOutboundConn = struct {
 
     pub fn write(self: *VlessOutboundConn, pool: ?*SecurityPool, data: []const u8) !security.WriteStep {
         const p: *SecurityPool = if (self.sec == .tls or self.sec == .reality) pool.? else undefined;
-        if (self.framing != .ws) {
+        if (self.xhttp_packet_up) {
+            if (data.len == 0) return .{ .written = 0 };
+            try self.sendPacketUpUplink(data);
+            return .{ .written = data.len };
+        }
+        if (!self.framing.isFramed()) {
             const switch_vision = if (self.vision_active and self.sec != .bypass_direct)
                 self.vision_detector.feed(data) == .switch_to_bypass_direct
             else
@@ -2389,40 +2899,85 @@ pub const VlessOutboundConn = struct {
         }
         if (data.len == 0) return .{ .written = 0 };
 
-        if (self.ws_tx_rem == 0) {
+        if (self.tx_off == self.tx_len) {
             const chunk_len = @min(data.len, 16384);
-            ws_mod.fillRandom(&self.ws_tx_mask);
-            const hlen = try ws_mod.encodeFrameHeader(&self.ws_tx_hdr, true, .binary, chunk_len, self.ws_tx_mask);
-            self.ws_tx_hdr_len = @intCast(hlen);
-            self.ws_tx_hdr_off = 0;
-            self.ws_tx_mask_off = 0;
-            self.ws_tx_rem = chunk_len;
+            const framed = try self.framing.encodeWrite(data[0..chunk_len], &self.tx_buf);
+            if (framed.ptr != &self.tx_buf) {
+                @memcpy(self.tx_buf[0..framed.len], framed);
+            }
+            self.tx_len = framed.len;
+            self.tx_off = 0;
+            self.tx_src_len = chunk_len;
         }
 
-        while (self.ws_tx_hdr_off < self.ws_tx_hdr_len) {
-            const wr = try self.sec.write(p, self.fd, self.ws_tx_hdr[self.ws_tx_hdr_off..self.ws_tx_hdr_len]);
+        while (self.tx_off < self.tx_len) {
+            const wr = try self.sec.write(p, self.fd, self.tx_buf[self.tx_off..self.tx_len]);
             switch (wr) {
-                .written => |n| self.ws_tx_hdr_off += @intCast(n),
+                .written => |n| {
+                    if (n == 0) return error.BrokenPipe;
+                    self.tx_off += n;
+                },
                 .want_read => return .want_read,
                 .want_write => return .want_write,
             }
         }
 
-        const take = @min(data.len, self.ws_tx_rem);
-        var masked: [4096]u8 = undefined;
-        const c = @min(take, masked.len);
-        @memcpy(masked[0..c], data[0..c]);
-        ws_mod.applyMask(masked[0..c], self.ws_tx_mask, self.ws_tx_mask_off);
+        const consumed = self.tx_src_len;
+        self.tx_off = 0;
+        self.tx_len = 0;
+        self.tx_src_len = 0;
+        return .{ .written = consumed };
+    }
 
-        const wr = try self.sec.write(p, self.fd, masked[0..c]);
-        switch (wr) {
-            .written => |n| {
-                self.ws_tx_mask_off +%= @truncate(n & 3);
-                self.ws_tx_rem -= n;
-                return .{ .written = n };
-            },
-            .want_read => return .want_read,
-            .want_write => return .want_write,
+    fn sendPacketUpUplink(self: *VlessOutboundConn, payload: []const u8) !void {
+        if (!build_options.with_xhttp) return error.TransportNotCompiled;
+        if (self.xhttp_prev_uplink_fd != sys.invalid_fd) {
+            sys.closeSocket(self.xhttp_prev_uplink_fd);
+            self.xhttp_prev_uplink_fd = sys.invalid_fd;
+        }
+        const srv_info = l4_tcp.endpointToSockAddr(self.xhttp_srv_addr) orelse return VlessAdapterError.InvalidServerAddress;
+        const fd = try sys.createNonBlockingTcpSocket(srv_info.family);
+        errdefer sys.closeSocket(fd);
+        sys.setTcpNoDelay(fd, true) catch {};
+
+        const conn_res = try sys.connectNonBlocking(fd, srv_info.sa.asSockAddr(), srv_info.sa.len);
+        if (conn_res == .InProgress) {
+            var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+            _ = std.posix.poll(&pfd, 5000) catch return error.ConnectionRefused;
+            if (!(sys.getSocketError(fd) catch false)) return error.ConnectionRefused;
+        }
+
+        var hdr_buf: [2048]u8 = undefined;
+        const xopts = xhttp_mod.Options{
+            .mode = .packet_up,
+            .path = self.transport_opts.path,
+            .host = self.transport_opts.host,
+            .padding = .{ .min = 0, .max = 0 },
+        };
+        const hdr = try xhttp_mod.buildUplinkRequest(&hdr_buf, xopts, &self.xhttp_sid, self.xhttp_seq, payload.len);
+        self.xhttp_seq += 1;
+
+        try writeAllBlocking(fd, hdr);
+        if (payload.len > 0) try writeAllBlocking(fd, payload);
+        sys.shutdownWrite(fd);
+        self.xhttp_prev_uplink_fd = fd;
+    }
+
+    fn writeAllBlocking(fd: sys.Fd, data: []const u8) !void {
+        var off: usize = 0;
+        while (off < data.len) {
+            const wr = sys.writeSocket(fd, data[off..]) catch return error.BrokenPipe;
+            switch (wr) {
+                .Ok => |n| {
+                    if (n == 0) return error.BrokenPipe;
+                    off += n;
+                },
+                .WouldBlock => {
+                    var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+                    _ = std.posix.poll(&pfd, 5000) catch return error.BrokenPipe;
+                },
+                else => return error.BrokenPipe,
+            }
         }
     }
 
@@ -2615,6 +3170,15 @@ pub const VlessOutboundConn = struct {
         poller: *poller_mod.Poller,
         token: poller_mod.EventToken,
     ) !void {
+        if (self.xhttp_packet_up) {
+            if (self.req_off < self.req_len) {
+                try self.sendPacketUpUplink(self.req_buf[self.req_off..self.req_len]);
+                self.req_off = self.req_len;
+            }
+            self.state = .ready;
+            try self.setInterest(poller, token, .{ .read = true, .write = false });
+            return;
+        }
         const p: *SecurityPool = if (self.sec == .tls or self.sec == .reality) pool.? else undefined;
         while (self.req_off < self.req_len) {
             const wr = try self.sec.write(p, self.fd, self.req_buf[self.req_off..self.req_len]);
@@ -2633,45 +3197,104 @@ pub const VlessOutboundConn = struct {
                 },
             }
         }
-        self.state = .reading_resp;
-        try self.driveReadResp(pool, poller, token);
+        // Transition immediately to .ready so client data can be forwarded without blocking
+        // on the lazy VLESS response header [0x00, 0x00].
+        self.state = .ready;
+        try self.setInterest(poller, token, .{ .read = true, .write = false });
     }
 
-    fn driveReadResp(
+    pub const RelayPumpOutcome = enum {
+        ok,
+        close,
+        abort,
+    };
+
+    pub fn pumpRelayRead(
         self: *VlessOutboundConn,
-        pool: ?*SecurityPool,
-        poller: *poller_mod.Poller,
+        w: *Worker,
+        slot: u32,
+        gen: u24,
+        pool_ptr: ?*SecurityPool,
         token: poller_mod.EventToken,
-    ) !void {
-        while (self.resp_len < 2) {
-            const rr = try self.read(pool, self.resp_buf[self.resp_len..]);
+        now_ms: i64,
+    ) RelayPumpOutcome {
+        const s = w.sessions.get(slot, gen) orelse return .ok;
+        while (s.lifecycle.canReadSource(.target_to_client)) {
+            const h = w.pool.acquire() orelse break;
+            const rr = self.read(pool_ptr, w.pool.slice(h)) catch {
+                w.pool.release(h) catch {};
+                return .abort;
+            };
             switch (rr) {
                 .data => |n| {
-                    self.resp_len += n;
-                    switch (vless_proto.parseResponse(self.resp_buf[0..self.resp_len])) {
-                        .need_more => continue,
-                        .err => return error.InvalidVlessResponse,
-                        .done => {
-                            self.state = .ready;
-                            try self.setInterest(poller, token, .{ .read = true, .write = false });
-                            return;
-                        },
+                    _ = s.lifecycle.onDataRead(.target_to_client, h, n) catch {
+                        w.pool.release(h) catch {};
+                        return .abort;
+                    };
+                    const out = duplex_pump.pumpWrite(sys, s.client_fd, .target_to_client, &s.lifecycle, &w.pool);
+                    if (out.aborted or out.terminated) return .close;
+                    if (out.want_dest_write) {
+                        w.setInterest(slot, gen, .client, .{ .read = s.client_interest.read, .write = true });
                     }
                 },
-                .eof => return error.UnexpectedEof,
+                .eof => {
+                    w.pool.release(h) catch {};
+                    const act = s.lifecycle.onSourceEof(.target_to_client, now_ms);
+                    if (act.shutdown_dest_write) sys.shutdownWrite(s.client_fd);
+                    if (act.session_terminated) return .close;
+                    self.setInterest(&w.poller, token, .{ .read = false, .write = self.interest.write }) catch {};
+                    break;
+                },
                 .want_read => {
-                    try self.setInterest(poller, token, .{ .read = true, .write = false });
-                    return;
+                    w.pool.release(h) catch {};
+                    break;
                 },
                 .want_write => {
-                    try self.setInterest(poller, token, .{ .read = false, .write = true });
-                    return;
+                    w.pool.release(h) catch {};
+                    self.setInterest(&w.poller, token, .{ .read = self.interest.read, .write = true }) catch {};
+                    break;
                 },
             }
         }
+        return .ok;
     }
 
-    fn setInterest(
+    pub fn pumpRelayWrite(
+        self: *VlessOutboundConn,
+        w: *Worker,
+        slot: u32,
+        gen: u24,
+        pool_ptr: ?*SecurityPool,
+        token: poller_mod.EventToken,
+    ) RelayPumpOutcome {
+        const s = w.sessions.get(slot, gen) orelse return .ok;
+        const d_idx = @backingInt(tcp_lifecycle.Direction.client_to_target);
+        while (s.lifecycle.queues[d_idx].peek(&w.pool)) |slice| {
+            const wr = self.write(pool_ptr, slice) catch return .abort;
+            switch (wr) {
+                .written => |n| {
+                    const res = s.lifecycle.onDestWrite(.client_to_target, n) catch return .abort;
+                    if (res.consumed_handle) |h| w.pool.release(h) catch {};
+                    if (res.action.resume_source_read) {
+                        w.setInterest(slot, gen, .client, .{ .read = true, .write = s.client_interest.write });
+                    }
+                    if (res.action.session_terminated) return .close;
+                },
+                .want_write => {
+                    self.setInterest(&w.poller, token, .{ .read = self.interest.read, .write = true }) catch {};
+                    return .ok;
+                },
+                .want_read => {
+                    self.setInterest(&w.poller, token, .{ .read = true, .write = self.interest.write }) catch {};
+                    return .ok;
+                },
+            }
+        }
+        self.setInterest(&w.poller, token, .{ .read = self.interest.read, .write = false }) catch {};
+        return .ok;
+    }
+
+    pub fn setInterest(
         self: *VlessOutboundConn,
         poller: *poller_mod.Poller,
         token: poller_mod.EventToken,
@@ -2883,7 +3506,7 @@ pub const VlessForwardServer = struct {
         const slot = ev.token.slot;
         const gen = ev.token.gen;
         if (slot >= self.conns.len) return;
-        const s = w.sessions.get(slot, gen) orelse return;
+        if (w.sessions.get(slot, gen) == null) return;
         if (ev.err) {
             self.abortForward(w, slot, gen);
             return;
@@ -2907,53 +3530,19 @@ pub const VlessForwardServer = struct {
         }
 
         if (ev.readable or ev.eof) {
-            while (s.lifecycle.canReadSource(.target_to_client)) {
-                const h = w.pool.acquire() orelse break;
-                const rr = conn.read(pool_ptr, w.pool.slice(h)) catch {
-                    w.pool.release(h) catch {};
+            switch (conn.pumpRelayRead(w, slot, gen, pool_ptr, token, now_ms)) {
+                .ok => {},
+                .close => {
+                    self.beginForwardClose(w, slot, gen, now_ms);
+                    return;
+                },
+                .abort => {
                     self.abortForward(w, slot, gen);
                     return;
-                };
-                switch (rr) {
-                    .data => |n| {
-                        _ = s.lifecycle.onDataRead(.target_to_client, h, n) catch {
-                            w.pool.release(h) catch {};
-                            self.abortForward(w, slot, gen);
-                            return;
-                        };
-                        const out = duplex_pump.pumpWrite(sys, s.client_fd, .target_to_client, &s.lifecycle, &w.pool);
-                        if (out.aborted or out.terminated) {
-                            self.beginForwardClose(w, slot, gen, now_ms);
-                            return;
-                        }
-                        if (out.want_dest_write) {
-                            w.setInterest(slot, gen, .client, .{ .read = s.client_interest.read, .write = true });
-                        }
-                    },
-                    .eof => {
-                        w.pool.release(h) catch {};
-                        const act = s.lifecycle.onSourceEof(.target_to_client, now_ms);
-                        if (act.shutdown_dest_write) sys.shutdownWrite(s.client_fd);
-                        if (act.session_terminated) {
-                            self.beginForwardClose(w, slot, gen, now_ms);
-                            return;
-                        }
-                        conn.setInterest(&w.poller, token, .{ .read = false, .write = conn.interest.write }) catch {};
-                        break;
-                    },
-                    .want_read => {
-                        w.pool.release(h) catch {};
-                        break;
-                    },
-                    .want_write => {
-                        w.pool.release(h) catch {};
-                        conn.setInterest(&w.poller, token, .{ .read = conn.interest.read, .write = true }) catch {};
-                        break;
-                    },
-                }
+                },
             }
         }
-        if (ev.writable and conn.state == .ready) {
+        if (w.sessions.get(slot, gen) != null and ev.writable and conn.state == .ready) {
             self.flushClientToOutbound(w, slot, gen, pool_ptr, now_ms);
         }
     }
@@ -2966,42 +3555,12 @@ pub const VlessForwardServer = struct {
         pool_ptr: ?*SecurityPool,
         now_ms: i64,
     ) void {
-        const s = w.sessions.get(slot, gen) orelse return;
-        const conn = &self.conns[slot];
         const token: poller_mod.EventToken = .{ .kind = .udp_assoc, .role = .target, .gen = gen, .slot = slot };
-        const d_idx = @backingInt(tcp_lifecycle.Direction.client_to_target);
-
-        while (s.lifecycle.queues[d_idx].peek(&w.pool)) |slice| {
-            const wr = conn.write(pool_ptr, slice) catch {
-                self.abortForward(w, slot, gen);
-                return;
-            };
-            switch (wr) {
-                .written => |n| {
-                    const res = s.lifecycle.onDestWrite(.client_to_target, n) catch {
-                        self.abortForward(w, slot, gen);
-                        return;
-                    };
-                    if (res.consumed_handle) |h| w.pool.release(h) catch {};
-                    if (res.action.resume_source_read) {
-                        w.setInterest(slot, gen, .client, .{ .read = true, .write = s.client_interest.write });
-                    }
-                    if (res.action.session_terminated) {
-                        self.beginForwardClose(w, slot, gen, now_ms);
-                        return;
-                    }
-                },
-                .want_write => {
-                    conn.setInterest(&w.poller, token, .{ .read = conn.interest.read, .write = true }) catch {};
-                    return;
-                },
-                .want_read => {
-                    conn.setInterest(&w.poller, token, .{ .read = true, .write = conn.interest.write }) catch {};
-                    return;
-                },
-            }
+        switch (self.conns[slot].pumpRelayWrite(w, slot, gen, pool_ptr, token)) {
+            .ok => {},
+            .close => self.beginForwardClose(w, slot, gen, now_ms),
+            .abort => self.abortForward(w, slot, gen),
         }
-        conn.setInterest(&w.poller, token, .{ .read = conn.interest.read, .write = false }) catch {};
     }
 
     fn beginForwardClose(self: *VlessForwardServer, w: *Worker, slot: u32, gen: u24, now_ms: i64) void {
