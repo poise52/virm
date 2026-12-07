@@ -16,6 +16,7 @@ pub const ss2022_test = @import("ss2022_test.zig");
 pub const h2_grpc_test = if (virm.transport.framing.has_grpc) @import("h2_grpc_test.zig") else struct {};
 pub const xhttp_test = if (virm.transport.framing.has_xhttp) @import("xhttp_test.zig") else struct {};
 pub const wave2_integration_test = @import("wave2_integration_test.zig");
+pub const memory_budget_test = @import("memory_budget_test.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -34,4 +35,5 @@ test {
     std.testing.refAllDecls(h2_grpc_test);
     std.testing.refAllDecls(xhttp_test);
     std.testing.refAllDecls(wave2_integration_test);
+    std.testing.refAllDecls(memory_budget_test);
 }

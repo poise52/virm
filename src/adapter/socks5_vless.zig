@@ -4,6 +4,7 @@ const address = @import("../core/address.zig");
 const dns_resolver = @import("../dns/resolver.zig");
 const socks5_proto = @import("../protocol/socks5.zig");
 const poller_mod = @import("../runtime/poller.zig");
+const session_table = @import("../runtime/session_table.zig");
 const tcp_lifecycle = @import("../runtime/tcp_lifecycle.zig");
 const duplex_pump = @import("../runtime/duplex_pump.zig");
 const worker_mod = @import("../runtime/worker.zig");
@@ -50,9 +51,12 @@ pub const Socks5VlessServer = struct {
     worker: Worker,
     opts: Socks5VlessOptions,
     sec_pool: ?SecurityPool,
+    outbound_hs_pool: vless_adapter.OutboundHandshakePool,
     phases: []SessionPhase,
     gens: []u24,
-    handshakes: []socks5_proto.Socks5Handshake,
+    s5_handshakes: session_table.SessionTable(socks5_proto.Socks5Handshake),
+    s5_hs_slot: []u32,
+    s5_hs_gen: []u24,
     targets: []address.Endpoint,
     conns: []VlessOutboundConn,
     reply_buf: [][32]u8,
@@ -79,9 +83,13 @@ pub const Socks5VlessServer = struct {
 
         var sec_pool: ?SecurityPool = null;
         if (opts.vless.tls.enabled or opts.vless.reality.enabled) {
-            sec_pool = try SecurityPool.initFromBudgets(allocator, cfg.budgets);
+            const sec_mode: security_pool.PoolMode = if (opts.vless.reality.enabled) .reality_only else .tls_only;
+            sec_pool = try SecurityPool.initFromBudgetsWithMode(allocator, cfg.budgets, sec_mode);
         }
         errdefer if (sec_pool) |*p| p.deinit();
+
+        var outbound_hs_pool = try vless_adapter.OutboundHandshakePool.init(allocator, cfg.budgets.handshakes);
+        errdefer outbound_hs_pool.deinit(allocator);
 
         const cap: usize = cfg.budgets.tcp_sessions;
 
@@ -93,8 +101,16 @@ pub const Socks5VlessServer = struct {
         errdefer allocator.free(gens);
         @memset(gens, 0);
 
-        const handshakes = try allocator.alloc(socks5_proto.Socks5Handshake, cap);
-        errdefer allocator.free(handshakes);
+        var s5_handshakes = try session_table.SessionTable(socks5_proto.Socks5Handshake).init(allocator, cfg.budgets.handshakes);
+        errdefer s5_handshakes.deinit(allocator);
+
+        const s5_hs_slot = try allocator.alloc(u32, cap);
+        errdefer allocator.free(s5_hs_slot);
+        @memset(s5_hs_slot, 0);
+
+        const s5_hs_gen = try allocator.alloc(u24, cap);
+        errdefer allocator.free(s5_hs_gen);
+        @memset(s5_hs_gen, 0);
 
         const targets = try allocator.alloc(address.Endpoint, cap);
         errdefer allocator.free(targets);
@@ -134,9 +150,12 @@ pub const Socks5VlessServer = struct {
             .worker = worker,
             .opts = opts,
             .sec_pool = sec_pool,
+            .outbound_hs_pool = outbound_hs_pool,
             .phases = phases,
             .gens = gens,
-            .handshakes = handshakes,
+            .s5_handshakes = s5_handshakes,
+            .s5_hs_slot = s5_hs_slot,
+            .s5_hs_gen = s5_hs_gen,
             .targets = targets,
             .conns = conns,
             .reply_buf = reply_buf,
@@ -153,6 +172,7 @@ pub const Socks5VlessServer = struct {
         for (self.phases, 0..) |ph, idx| {
             if (ph != .none) {
                 const slot: u32 = @intCast(idx);
+                self.releaseS5Handshake(slot);
                 self.conns[slot].deinit(pool_ptr, &self.worker.poller);
                 self.phases[slot] = .none;
             }
@@ -167,9 +187,12 @@ pub const Socks5VlessServer = struct {
         self.allocator.free(self.reply_buf);
         self.allocator.free(self.conns);
         self.allocator.free(self.targets);
-        self.allocator.free(self.handshakes);
+        self.allocator.free(self.s5_hs_gen);
+        self.allocator.free(self.s5_hs_slot);
+        self.s5_handshakes.deinit(self.allocator);
         self.allocator.free(self.gens);
         self.allocator.free(self.phases);
+        self.outbound_hs_pool.deinit(self.allocator);
         if (self.sec_pool) |*p| p.deinit();
         self.worker.deinit(self.allocator);
         self.* = undefined;
@@ -201,10 +224,18 @@ pub const Socks5VlessServer = struct {
             if (ph == .none) continue;
             const slot: u32 = @intCast(idx);
             if (w.sessions.get(slot, self.gens[slot]) == null) {
+                self.releaseS5Handshake(slot);
                 self.conns[slot].deinit(pool_ptr, &w.poller);
                 self.phases[slot] = .none;
                 if (self.pending_dns.len > 0) self.pending_dns[slot] = null;
             }
+        }
+    }
+
+    fn releaseS5Handshake(self: *Socks5VlessServer, slot: u32) void {
+        if (self.s5_hs_gen[slot] != 0) {
+            self.s5_handshakes.release(self.s5_hs_slot[slot], self.s5_hs_gen[slot]) catch {};
+            self.s5_hs_gen[slot] = 0;
         }
     }
 
@@ -215,9 +246,14 @@ pub const Socks5VlessServer = struct {
             return;
         };
         const slot = handle.slot;
+        const s5_h = self.s5_handshakes.allocate(socks5_proto.Socks5Handshake.init()) catch {
+            w.closeSession(slot, handle.gen);
+            return;
+        };
         self.gens[slot] = handle.gen;
         self.phases[slot] = .socks5_handshake;
-        self.handshakes[slot] = socks5_proto.Socks5Handshake.init();
+        self.s5_hs_slot[slot] = s5_h.slot;
+        self.s5_hs_gen[slot] = s5_h.gen;
         self.conns[slot] = .{};
         self.reply_len[slot] = 0;
         self.reply_off[slot] = 0;
@@ -338,9 +374,13 @@ pub const Socks5VlessServer = struct {
             },
         };
 
+        const s5_hs = self.s5_handshakes.get(self.s5_hs_slot[slot], self.s5_hs_gen[slot]) orelse {
+            self.abortSession(w, slot, gen);
+            return;
+        };
         var off: usize = 0;
         while (off < n) {
-            switch (self.handshakes[slot].feed(buf[off..n])) {
+            switch (s5_hs.feed(buf[off..n])) {
                 .need_more => return,
                 .send_method_reply => |mr| {
                     off += mr.consumed;
@@ -377,6 +417,7 @@ pub const Socks5VlessServer = struct {
                         }
                     }
                     self.targets[slot] = rd.request.endpoint.toEndpoint();
+                    self.releaseS5Handshake(slot);
                     w.setInterest(slot, gen, .client, .{ .read = false, .write = false });
                     self.beginOutboundConnect(w, slot, gen, now_ms);
                     return;
@@ -487,7 +528,7 @@ pub const Socks5VlessServer = struct {
         const token: poller_mod.EventToken = .{ .kind = .udp_assoc, .role = .target, .gen = gen, .slot = slot };
         const pool_ptr: ?*SecurityPool = if (self.sec_pool) |*p| p else null;
         const eff_opts = self.resolvedVlessOpts(resolved_ip);
-        self.conns[slot].startConnect(pool_ptr, &w.poller, token, self.targets[slot], .tcp, eff_opts) catch {
+        self.conns[slot].startConnectWithPools(pool_ptr, &w.pool, &self.outbound_hs_pool, &w.poller, token, self.targets[slot], .tcp, eff_opts) catch {
             self.sendErrorReplyAndClose(w, slot, gen, .connection_refused);
             return;
         };
@@ -683,6 +724,7 @@ pub const Socks5VlessServer = struct {
 
     fn abortSession(self: *Socks5VlessServer, w: *Worker, slot: u32, gen: u24) void {
         const pool_ptr: ?*SecurityPool = if (self.sec_pool) |*p| p else null;
+        self.releaseS5Handshake(slot);
         self.conns[slot].deinit(pool_ptr, &w.poller);
         self.phases[slot] = .none;
         if (self.pending_dns.len > 0) self.pending_dns[slot] = null;

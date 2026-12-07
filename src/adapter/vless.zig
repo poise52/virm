@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const sys = @import("../platform/sys.zig");
 const address = @import("../core/address.zig");
@@ -127,7 +128,11 @@ const VlessUdpState = struct {
     udp_fd: sys.Fd = sys.invalid_fd,
     udp_interest: poller_mod.Interest = .{},
     target_sa: sys.SockAddr = .{},
-    decoder: vless_proto.UdpFrameDecoder = vless_proto.UdpFrameDecoder.init(),
+    buf_handle: ?buffer_pool.BufferHandle = null,
+    buf_len: u16 = 0,
+    expected_len: u16 = 0,
+    len_bytes_got: u2 = 0,
+    len_hi: u8 = 0,
 };
 
 const MAX_UDP_DATAGRAMS_PER_EVENT: usize = 64;
@@ -155,6 +160,9 @@ pub const VlessServer = struct {
     resp_len: []u8,
     resp_off: []u8,
     framings: []framing_mod.TransportFraming,
+    transport_hs_pool: ?OutboundHandshakePool,
+    transport_hs_slot: []u32,
+    transport_hs_gen: []u24,
     ws_tx_hdr: [][32]u8,
     ws_tx_hdr_len: []u8,
     ws_tx_hdr_off: []u8,
@@ -166,7 +174,7 @@ pub const VlessServer = struct {
     xhttp_uplink_slot: []?u32,
     xhttp_uplink_gen: []u24,
     xhttp_uplink_rem: []usize,
-    hs_parsers: session_table.SessionTable(vless_proto.VlessRequestParser),
+    hs_parsers: OutboundHandshakePool,
     hs_parser_slot: []u32,
     hs_parser_gen: []u24,
     udp_table: session_table.SessionTable(VlessUdpState),
@@ -214,35 +222,36 @@ pub const VlessServer = struct {
         if (opts.user_registry) |reg| worker.attachUserRegistry(reg);
 
         var sec_pool: ?SecurityPool = null;
+        errdefer if (sec_pool) |*p| p.deinit();
         var security_idx: []?u16 = &.{};
+        errdefer if (security_idx.len > 0) allocator.free(security_idx);
         var security_gen: []u16 = &.{};
+        errdefer if (security_gen.len > 0) allocator.free(security_gen);
         var vision_active: []bool = &.{};
+        errdefer if (vision_active.len > 0) allocator.free(vision_active);
         var vision_bypass: []bool = &.{};
+        errdefer if (vision_bypass.len > 0) allocator.free(vision_bypass);
         var vision_detectors: []vision.InnerTlsDetector = &.{};
+        errdefer if (vision_detectors.len > 0) allocator.free(vision_detectors);
         const cap: usize = cfg.budgets.tcp_sessions;
 
         if (opts.tls.enabled or opts.reality.enabled) {
-            sec_pool = try SecurityPool.initFromBudgets(allocator, cfg.budgets);
-            errdefer if (sec_pool) |*p| p.deinit();
+            const sec_mode: security_pool.PoolMode = if (opts.reality.enabled) .reality_only else .tls_only;
+            sec_pool = try SecurityPool.initFromBudgetsWithMode(allocator, cfg.budgets, sec_mode);
 
             security_idx = try allocator.alloc(?u16, cap);
-            errdefer allocator.free(security_idx);
             @memset(security_idx, null);
 
             security_gen = try allocator.alloc(u16, cap);
-            errdefer allocator.free(security_gen);
             @memset(security_gen, 0);
 
             vision_active = try allocator.alloc(bool, cap);
-            errdefer allocator.free(vision_active);
             @memset(vision_active, false);
 
             vision_bypass = try allocator.alloc(bool, cap);
-            errdefer allocator.free(vision_bypass);
             @memset(vision_bypass, false);
 
             vision_detectors = try allocator.alloc(vision.InnerTlsDetector, cap);
-            errdefer allocator.free(vision_detectors);
             @memset(vision_detectors, .{});
         }
 
@@ -274,34 +283,49 @@ pub const VlessServer = struct {
         @memset(resp_off, 0);
 
         var framings: []framing_mod.TransportFraming = &.{};
+        errdefer if (framings.len > 0) allocator.free(framings);
+        var transport_hs_pool: ?OutboundHandshakePool = null;
+        errdefer if (transport_hs_pool) |*tp| tp.deinit(allocator);
+        var transport_hs_slot: []u32 = &.{};
+        errdefer if (transport_hs_slot.len > 0) allocator.free(transport_hs_slot);
+        var transport_hs_gen: []u24 = &.{};
+        errdefer if (transport_hs_gen.len > 0) allocator.free(transport_hs_gen);
         var ws_tx_hdr: [][32]u8 = &.{};
+        errdefer if (ws_tx_hdr.len > 0) allocator.free(ws_tx_hdr);
         var ws_tx_hdr_len: []u8 = &.{};
+        errdefer if (ws_tx_hdr_len.len > 0) allocator.free(ws_tx_hdr_len);
         var ws_tx_hdr_off: []u8 = &.{};
+        errdefer if (ws_tx_hdr_off.len > 0) allocator.free(ws_tx_hdr_off);
         var ws_tx_rem: []u32 = &.{};
+        errdefer if (ws_tx_rem.len > 0) allocator.free(ws_tx_rem);
         var tx_trailer_len: []u8 = &.{};
+        errdefer if (tx_trailer_len.len > 0) allocator.free(tx_trailer_len);
         var tx_trailer_off: []u8 = &.{};
+        errdefer if (tx_trailer_off.len > 0) allocator.free(tx_trailer_off);
+
         if (opts.transport.type != .raw) {
             framings = try allocator.alloc(framing_mod.TransportFraming, cap);
-            errdefer allocator.free(framings);
             @memset(framings, .raw);
+
+            transport_hs_pool = try OutboundHandshakePool.init(allocator, cfg.budgets.handshakes);
+
+            transport_hs_slot = try allocator.alloc(u32, cap);
+            @memset(transport_hs_slot, 0);
+
+            transport_hs_gen = try allocator.alloc(u24, cap);
+            @memset(transport_hs_gen, 0);
 
             if (opts.transport.type != .httpupgrade) {
                 ws_tx_hdr = try allocator.alloc([32]u8, cap);
-                errdefer allocator.free(ws_tx_hdr);
                 ws_tx_hdr_len = try allocator.alloc(u8, cap);
-                errdefer allocator.free(ws_tx_hdr_len);
                 @memset(ws_tx_hdr_len, 0);
                 ws_tx_hdr_off = try allocator.alloc(u8, cap);
-                errdefer allocator.free(ws_tx_hdr_off);
                 @memset(ws_tx_hdr_off, 0);
                 ws_tx_rem = try allocator.alloc(u32, cap);
-                errdefer allocator.free(ws_tx_rem);
                 @memset(ws_tx_rem, 0);
                 tx_trailer_len = try allocator.alloc(u8, cap);
-                errdefer allocator.free(tx_trailer_len);
                 @memset(tx_trailer_len, 0);
                 tx_trailer_off = try allocator.alloc(u8, cap);
-                errdefer allocator.free(tx_trailer_off);
                 @memset(tx_trailer_off, 0);
             }
         }
@@ -328,7 +352,7 @@ pub const VlessServer = struct {
             @memset(xhttp_uplink_rem, 0);
         }
 
-        var hs_parsers = try session_table.SessionTable(vless_proto.VlessRequestParser).init(allocator, cfg.budgets.handshakes);
+        var hs_parsers = try OutboundHandshakePool.init(allocator, cfg.budgets.handshakes);
         errdefer hs_parsers.deinit(allocator);
 
         const hs_parser_slot = try allocator.alloc(u32, cap);
@@ -380,6 +404,9 @@ pub const VlessServer = struct {
             .resp_len = resp_len,
             .resp_off = resp_off,
             .framings = framings,
+            .transport_hs_pool = transport_hs_pool,
+            .transport_hs_slot = transport_hs_slot,
+            .transport_hs_gen = transport_hs_gen,
             .ws_tx_hdr = ws_tx_hdr,
             .ws_tx_hdr_len = ws_tx_hdr_len,
             .ws_tx_hdr_off = ws_tx_hdr_off,
@@ -439,6 +466,9 @@ pub const VlessServer = struct {
                 self.allocator.free(self.ws_tx_hdr_len);
                 self.allocator.free(self.ws_tx_hdr);
             }
+            self.allocator.free(self.transport_hs_gen);
+            self.allocator.free(self.transport_hs_slot);
+            if (self.transport_hs_pool) |*tp| tp.deinit(self.allocator);
             self.allocator.free(self.framings);
         }
         self.allocator.free(self.req_ports);
@@ -541,7 +571,11 @@ pub const VlessServer = struct {
         self.udp_slot[slot] = 0;
         self.udp_gen[slot] = 0;
         if (self.framings.len > 0) {
-            self.framings[slot] = framing_mod.TransportFraming.init(.server, self.opts.transport);
+            self.framings[slot] = .raw;
+        }
+        if (self.transport_hs_gen.len > 0) {
+            self.transport_hs_slot[slot] = 0;
+            self.transport_hs_gen[slot] = 0;
         }
         if (self.ws_tx_hdr_len.len > 0) {
             self.ws_tx_hdr_len[slot] = 0;
@@ -761,13 +795,27 @@ pub const VlessServer = struct {
         }
     }
 
+    fn releaseTransportHandshake(self: *VlessServer, slot: u32) void {
+        if (self.transport_hs_gen.len > 0 and self.transport_hs_gen[slot] != 0) {
+            if (self.transport_hs_pool) |*tp| {
+                tp.release(self.transport_hs_slot[slot], self.transport_hs_gen[slot]) catch {};
+            }
+            self.transport_hs_gen[slot] = 0;
+        }
+    }
+
     fn cleanupAuxForSlot(self: *VlessServer, slot: u32) void {
+        self.releaseTransportHandshake(slot);
         if (self.hs_parser_gen[slot] != 0) {
             self.hs_parsers.release(self.hs_parser_slot[slot], self.hs_parser_gen[slot]) catch {};
             self.hs_parser_gen[slot] = 0;
         }
         if (self.udp_gen[slot] != 0) {
             if (self.udp_table.get(self.udp_slot[slot], self.udp_gen[slot])) |ust| {
+                if (ust.buf_handle) |h| {
+                    self.worker.pool.release(h) catch {};
+                    ust.buf_handle = null;
+                }
                 if (ust.udp_fd != sys.invalid_fd) {
                     self.worker.poller.unregister(ust.udp_fd, ust.udp_interest);
                     sys.closeSocket(ust.udp_fd);
@@ -802,6 +850,10 @@ pub const VlessServer = struct {
         w.detachTarget(slot, gen);
         if (self.udp_gen[slot] != 0) {
             if (self.udp_table.get(self.udp_slot[slot], self.udp_gen[slot])) |ust| {
+                if (ust.buf_handle) |h| {
+                    w.pool.release(h) catch {};
+                    ust.buf_handle = null;
+                }
                 if (ust.udp_fd != sys.invalid_fd) {
                     w.poller.unregister(ust.udp_fd, ust.udp_interest);
                     sys.closeSocket(ust.udp_fd);
@@ -936,7 +988,7 @@ pub const VlessServer = struct {
     }
 
     fn beginTransportOrVless(self: *VlessServer, w: *Worker, slot: u32, gen: u24, now_ms: i64) void {
-        const p_handle = self.hs_parsers.allocate(vless_proto.VlessRequestParser.init()) catch {
+        const p_handle = self.hs_parsers.allocate(.{}) catch {
             self.abortSession(w, slot, gen);
             return;
         };
@@ -950,6 +1002,18 @@ pub const VlessServer = struct {
                 self.readVlessRequest(w, slot, gen, false, now_ms);
             }
         } else {
+            const tp = &(self.transport_hs_pool orelse {
+                self.abortSession(w, slot, gen);
+                return;
+            });
+            const th_handle = tp.allocate(.{}) catch {
+                self.abortSession(w, slot, gen);
+                return;
+            };
+            self.transport_hs_slot[slot] = th_handle.slot;
+            self.transport_hs_gen[slot] = th_handle.gen;
+            const th_entry = tp.get(th_handle.slot, th_handle.gen).?;
+            self.framings[slot] = framing_mod.TransportFraming.initWithHandshake(.server, self.opts.transport, &th_entry.transport_hs);
             self.states[slot] = .transport_handshake;
             if (self.getSecurityLayer(slot) != .plain) {
                 self.driveTransportHandshake(w, slot, gen, false, now_ms);
@@ -1009,13 +1073,24 @@ pub const VlessServer = struct {
                     } } };
                 }
             }
-            switch (framing.feedHandshake(buf[0..n], self.opts.transport, &resp_tmp, &ed_tmp)) {
+            const th_entry = blk: {
+                const tp = &(self.transport_hs_pool orelse {
+                    self.abortSession(w, slot, gen);
+                    return;
+                });
+                break :blk tp.get(self.transport_hs_slot[slot], self.transport_hs_gen[slot]) orelse {
+                    self.abortSession(w, slot, gen);
+                    return;
+                };
+            };
+            switch (framing.feedHandshakeWith(&th_entry.transport_hs, buf[0..n], self.opts.transport, &resp_tmp, &ed_tmp)) {
                 .need_more => continue,
                 .err => {
                     self.abortSession(w, slot, gen);
                     return;
                 },
                 .reject => |rej| {
+                    self.releaseTransportHandshake(slot);
                     @memcpy(hs.reply_buf[0..rej.response_len], resp_tmp[0..rej.response_len]);
                     hs.reply_len = @intCast(rej.response_len);
                     hs.reply_offset = 0;
@@ -1024,6 +1099,7 @@ pub const VlessServer = struct {
                     return;
                 },
                 .done => |d| {
+                    self.releaseTransportHandshake(slot);
                     @memcpy(hs.reply_buf[0..d.response_len], resp_tmp[0..d.response_len]);
                     hs.reply_len = @intCast(d.response_len);
                     hs.reply_offset = 0;
@@ -1135,10 +1211,11 @@ pub const VlessServer = struct {
     }
 
     fn feedVlessBytes(self: *VlessServer, w: *Worker, slot: u32, gen: u24, data: []const u8, now_ms: i64) ?bool {
-        const parser = self.hs_parsers.get(self.hs_parser_slot[slot], self.hs_parser_gen[slot]) orelse {
+        const hs_entry = self.hs_parsers.get(self.hs_parser_slot[slot], self.hs_parser_gen[slot]) orelse {
             self.abortSession(w, slot, gen);
             return null;
         };
+        const parser = &hs_entry.vless_parser;
         switch (parser.feed(data)) {
             .need_more => return false,
             .err => {
@@ -1256,10 +1333,11 @@ pub const VlessServer = struct {
         var buf: [2048]u8 = undefined;
 
         while (true) {
-            const parser = self.hs_parsers.get(self.hs_parser_slot[slot], self.hs_parser_gen[slot]) orelse {
+            const hs_entry = self.hs_parsers.get(self.hs_parser_slot[slot], self.hs_parser_gen[slot]) orelse {
                 self.abortSession(w, slot, gen);
                 return;
             };
+            const parser = &hs_entry.vless_parser;
 
             const r = layer.read(self.secPoolPtr(), s.client_fd, &buf) catch {
                 self.abortSession(w, slot, gen);
@@ -2277,6 +2355,17 @@ pub const VlessServer = struct {
         }
     }
 
+    fn sendUdpPayload(self: *VlessServer, w: *Worker, slot: u32, gen: u24, ust: *VlessUdpState, payload: []const u8) void {
+        _ = self;
+        if (sys.sendTo(ust.udp_fd, payload, ust.target_sa.asSockAddr(), ust.target_sa.len)) |_| {
+            if (w.sessions.get(slot, gen)) |s| {
+                if (s.user_record) |rec| {
+                    _ = rec.bytes_up.fetchAdd(payload.len, .monotonic);
+                }
+            }
+        } else |_| {}
+    }
+
     fn feedUdpClientBytes(self: *VlessServer, w: *Worker, slot: u32, gen: u24, data: []const u8, _: i64) void {
         const ust = self.udp_table.get(self.udp_slot[slot], self.udp_gen[slot]) orelse {
             self.abortSession(w, slot, gen);
@@ -2284,22 +2373,54 @@ pub const VlessServer = struct {
         };
         var off: usize = 0;
         while (off < data.len) {
-            switch (ust.decoder.feed(data[off..])) {
-                .need_more => return,
-                .err => {
+            if (ust.len_bytes_got < 2) {
+                if (ust.len_bytes_got == 0) {
+                    ust.len_hi = data[off];
+                    ust.len_bytes_got = 1;
+                    off += 1;
+                    continue;
+                }
+                const frame_len: u16 = (@as(u16, ust.len_hi) << 8) | @as(u16, data[off]);
+                off += 1;
+                if (frame_len > vless_proto.MAX_UDP_PAYLOAD_LEN) {
                     self.abortSession(w, slot, gen);
                     return;
-                },
-                .frame => |f| {
-                    off += f.consumed;
-                    if (sys.sendTo(ust.udp_fd, f.payload, ust.target_sa.asSockAddr(), ust.target_sa.len)) |_| {
-                        if (w.sessions.get(slot, gen)) |s| {
-                            if (s.user_record) |rec| {
-                                _ = rec.bytes_up.fetchAdd(f.payload.len, .monotonic);
-                            }
-                        }
-                    } else |_| {}
-                },
+                }
+                ust.expected_len = frame_len;
+                ust.len_bytes_got = 2;
+            }
+
+            const rem_payload: usize = ust.expected_len - ust.buf_len;
+            const avail: usize = data.len - off;
+            if (ust.buf_len == 0 and avail >= rem_payload) {
+                self.sendUdpPayload(w, slot, gen, ust, data[off .. off + rem_payload]);
+                off += rem_payload;
+                ust.len_bytes_got = 0;
+                ust.expected_len = 0;
+                continue;
+            }
+
+            const h = ust.buf_handle orelse blk: {
+                const acquired = w.pool.acquire() orelse {
+                    self.abortSession(w, slot, gen);
+                    return;
+                };
+                ust.buf_handle = acquired;
+                break :blk acquired;
+            };
+            const dst = w.pool.slice(h);
+            const take = @min(rem_payload, avail);
+            @memcpy(dst[ust.buf_len .. ust.buf_len + take], data[off .. off + take]);
+            ust.buf_len += @intCast(take);
+            off += take;
+
+            if (ust.buf_len == ust.expected_len) {
+                self.sendUdpPayload(w, slot, gen, ust, dst[0..ust.expected_len]);
+                w.pool.release(h) catch {};
+                ust.buf_handle = null;
+                ust.buf_len = 0;
+                ust.expected_len = 0;
+                ust.len_bytes_got = 0;
             }
         }
     }
@@ -2494,6 +2615,20 @@ pub const VlessRespState = enum(u2) {
     done,
 };
 
+pub const OutboundHandshakeEntry = struct {
+    hs_buf: [2048]u8 = undefined,
+    hs_len: u16 = 0,
+    hs_off: u16 = 0,
+    req_buf: [vless_proto.MAX_REQUEST_LEN + 64]u8 = undefined,
+    req_len: u16 = 0,
+    req_off: u16 = 0,
+    transport_hs: framing_mod.TransportHandshake = .none,
+    vless_parser: vless_proto.VlessRequestParser = vless_proto.VlessRequestParser.init(),
+};
+
+pub const OutboundHandshakePool = session_table.SessionTable(OutboundHandshakeEntry);
+pub const MAX_FRAMED_WRITE_CHUNK: usize = buffer_pool.BUFFER_SIZE - 64;
+
 /// Non-blocking VLESS v0 outbound connection state machine (Raw, HTTPUpgrade, WS, H2, gRPC, XHTTP; Plain, TLS, or REALITY).
 pub const VlessOutboundConn = struct {
     fd: sys.Fd = sys.invalid_fd,
@@ -2504,31 +2639,157 @@ pub const VlessOutboundConn = struct {
     framing: framing_mod.TransportFraming = .raw,
     transport_opts: framing_mod.TransportOptions = .{},
     state: OutboundState = .idle,
-    hs_buf: [2048]u8 = undefined,
-    hs_len: usize = 0,
-    hs_off: usize = 0,
-    req_buf: [vless_proto.MAX_REQUEST_LEN + 64]u8 = undefined,
-    req_len: usize = 0,
-    req_off: usize = 0,
+    buf_pool: ?*buffer_pool.BufferPool = null,
+    hs_pool: ?*OutboundHandshakePool = null,
+    hs_slot: u32 = 0,
+    hs_gen: u24 = 0,
+    fallback_hs: ?*OutboundHandshakeEntry = null,
     resp_buf: [2]u8 = undefined,
     resp_len: usize = 0,
     vless_resp_state: VlessRespState = .version,
     vless_addons_rem: u8 = 0,
-    pending_buf: [16384 + 64]u8 = undefined,
-    pending_off: usize = 0,
-    pending_len: usize = 0,
-    decoded_buf: [16384]u8 = undefined,
-    decoded_off: usize = 0,
-    decoded_len: usize = 0,
-    tx_buf: [16384 + 64]u8 = undefined,
-    tx_len: usize = 0,
-    tx_off: usize = 0,
-    tx_src_len: usize = 0,
+    pending_handle: ?buffer_pool.BufferHandle = null,
+    pending_fallback: ?*[buffer_pool.BUFFER_SIZE]u8 = null,
+    pending_off: u16 = 0,
+    pending_len: u16 = 0,
+    decoded_handle: ?buffer_pool.BufferHandle = null,
+    decoded_fallback: ?*[buffer_pool.BUFFER_SIZE]u8 = null,
+    decoded_off: u16 = 0,
+    decoded_len: u16 = 0,
+    tx_handle: ?buffer_pool.BufferHandle = null,
+    tx_fallback: ?*[buffer_pool.BUFFER_SIZE]u8 = null,
+    tx_len: u16 = 0,
+    tx_off: u16 = 0,
+    tx_src_len: u16 = 0,
     xhttp_packet_up: bool = false,
     xhttp_sid: [36]u8 = undefined,
     xhttp_seq: u64 = 0,
     xhttp_srv_addr: address.Endpoint = undefined,
     xhttp_prev_uplink_fd: sys.Fd = sys.invalid_fd,
+
+    fn ensureSlotSlice(
+        self: *VlessOutboundConn,
+        handle_ptr: *?buffer_pool.BufferHandle,
+        fb_ptr: *?*[buffer_pool.BUFFER_SIZE]u8,
+    ) ![]u8 {
+        if (self.buf_pool) |bp| {
+            if (handle_ptr.*) |h| return bp.slice(h);
+            const h = bp.acquire() orelse return error.PoolExhausted;
+            handle_ptr.* = h;
+            return bp.slice(h);
+        }
+        if (builtin.is_test) {
+            if (fb_ptr.*) |p| return p;
+            const p = try std.heap.page_allocator.create([buffer_pool.BUFFER_SIZE]u8);
+            fb_ptr.* = p;
+            return p;
+        }
+        return error.PoolExhausted;
+    }
+
+    fn getSlotSlice(
+        self: *VlessOutboundConn,
+        handle: ?buffer_pool.BufferHandle,
+        fb: ?*[buffer_pool.BUFFER_SIZE]u8,
+    ) ?[]u8 {
+        if (self.buf_pool) |bp| {
+            if (handle) |h| return bp.slice(h);
+            return null;
+        }
+        if (builtin.is_test) {
+            if (fb) |p| return p;
+        }
+        return null;
+    }
+
+    fn releaseSlot(
+        self: *VlessOutboundConn,
+        handle_ptr: *?buffer_pool.BufferHandle,
+        fb_ptr: *?*[buffer_pool.BUFFER_SIZE]u8,
+    ) void {
+        if (self.buf_pool) |bp| {
+            if (handle_ptr.*) |h| {
+                bp.release(h) catch {};
+                handle_ptr.* = null;
+            }
+        }
+        if (builtin.is_test) {
+            if (fb_ptr.*) |p| {
+                std.heap.page_allocator.destroy(p);
+                fb_ptr.* = null;
+            }
+        }
+    }
+
+    fn acquireHandshake(self: *VlessOutboundConn) !*OutboundHandshakeEntry {
+        if (self.hs_pool) |hp| {
+            const h = hp.allocate(.{}) catch return error.PoolExhausted;
+            self.hs_slot = h.slot;
+            self.hs_gen = h.gen;
+            return hp.get(h.slot, h.gen).?;
+        }
+        if (builtin.is_test) {
+            if (self.fallback_hs) |ptr| {
+                ptr.* = .{};
+                return ptr;
+            }
+            const ptr = try std.heap.page_allocator.create(OutboundHandshakeEntry);
+            ptr.* = .{};
+            self.fallback_hs = ptr;
+            return ptr;
+        }
+        return error.PoolExhausted;
+    }
+
+    fn getHandshake(self: *VlessOutboundConn) ?*OutboundHandshakeEntry {
+        if (self.hs_pool) |hp| {
+            if (self.hs_gen == 0) return null;
+            return hp.get(self.hs_slot, self.hs_gen);
+        }
+        if (builtin.is_test) {
+            return self.fallback_hs;
+        }
+        return null;
+    }
+
+    fn releaseHandshake(self: *VlessOutboundConn) void {
+        if (self.hs_gen != 0) {
+            if (self.hs_pool) |hp| {
+                hp.release(self.hs_slot, self.hs_gen) catch {};
+            }
+            self.hs_gen = 0;
+        }
+        if (builtin.is_test) {
+            if (self.fallback_hs) |ptr| {
+                std.heap.page_allocator.destroy(ptr);
+                self.fallback_hs = null;
+            }
+        }
+    }
+
+    pub fn setPools(
+        self: *VlessOutboundConn,
+        buf_pool: ?*buffer_pool.BufferPool,
+        hs_pool: ?*OutboundHandshakePool,
+    ) void {
+        self.buf_pool = buf_pool;
+        self.hs_pool = hs_pool;
+    }
+
+    pub fn startConnectWithPools(
+        self: *VlessOutboundConn,
+        pool: ?*SecurityPool,
+        buf_pool: ?*buffer_pool.BufferPool,
+        hs_pool: ?*OutboundHandshakePool,
+        poller: *poller_mod.Poller,
+        token: poller_mod.EventToken,
+        target_ep: address.Endpoint,
+        cmd: vless_proto.Command,
+        opts: VlessOutboundOptions,
+    ) !void {
+        self.setPools(buf_pool, hs_pool);
+        return self.startConnect(pool, poller, token, target_ep, cmd, opts);
+    }
 
     pub fn startConnect(
         self: *VlessOutboundConn,
@@ -2563,9 +2824,9 @@ pub const VlessOutboundConn = struct {
             });
         }
         self.transport_opts = eff_transport;
-        self.framing = framing_mod.TransportFraming.init(.client, eff_transport);
-        self.hs_len = 0;
-        self.hs_off = 0;
+        const hs_entry = try self.acquireHandshake();
+        errdefer self.releaseHandshake();
+        self.framing = framing_mod.TransportFraming.initWithHandshake(.client, eff_transport, &hs_entry.transport_hs);
         self.pending_off = 0;
         self.pending_len = 0;
         self.decoded_off = 0;
@@ -2613,31 +2874,31 @@ pub const VlessOutboundConn = struct {
                 .host = eff_transport.host,
                 .padding = .{ .min = 0, .max = 0 },
             };
-            const hs_slice = try xhttp_mod.buildDownlinkRequest(&self.hs_buf, xopts, &self.xhttp_sid);
-            self.hs_len = hs_slice.len;
-            @memcpy(self.req_buf[0..req_slice.len], req_slice);
-            self.req_len = req_slice.len;
-            self.req_off = 0;
+            const hs_slice = try xhttp_mod.buildDownlinkRequest(&hs_entry.hs_buf, xopts, &self.xhttp_sid);
+            hs_entry.hs_len = @intCast(hs_slice.len);
+            @memcpy(hs_entry.req_buf[0..req_slice.len], req_slice);
+            hs_entry.req_len = @intCast(req_slice.len);
+            hs_entry.req_off = 0;
         } else {
             if (eff_transport.type != .raw) {
-                const hs_slice = try self.framing.buildClientHandshake(eff_transport, early_data, &self.hs_buf);
-                self.hs_len = hs_slice.len;
+                const hs_slice = try self.framing.buildClientHandshake(eff_transport, early_data, &hs_entry.hs_buf);
+                hs_entry.hs_len = @intCast(hs_slice.len);
             }
 
             if (is_ws_ed) {
-                self.req_len = 0;
-                self.req_off = 0;
+                hs_entry.req_len = 0;
+                hs_entry.req_off = 0;
             } else if (self.framing.isFramed()) {
-                const framed = try self.framing.encodeWrite(req_slice, &self.req_buf);
-                if (framed.ptr != &self.req_buf) {
-                    @memcpy(self.req_buf[0..framed.len], framed);
+                const framed = try self.framing.encodeWrite(req_slice, &hs_entry.req_buf);
+                if (framed.ptr != &hs_entry.req_buf) {
+                    @memcpy(hs_entry.req_buf[0..framed.len], framed);
                 }
-                self.req_len = framed.len;
-                self.req_off = 0;
+                hs_entry.req_len = @intCast(framed.len);
+                hs_entry.req_off = 0;
             } else {
-                @memcpy(self.req_buf[0..req_slice.len], req_slice);
-                self.req_len = req_slice.len;
-                self.req_off = 0;
+                @memcpy(hs_entry.req_buf[0..req_slice.len], req_slice);
+                hs_entry.req_len = @intCast(req_slice.len);
+                hs_entry.req_off = 0;
             }
         }
         self.resp_len = 0;
@@ -2660,6 +2921,19 @@ pub const VlessOutboundConn = struct {
     }
 
     pub fn deinit(self: *VlessOutboundConn, pool: ?*SecurityPool, poller: *poller_mod.Poller) void {
+        self.releaseHandshake();
+        const handles = [_]*?buffer_pool.BufferHandle{ &self.pending_handle, &self.decoded_handle, &self.tx_handle };
+        const fallbacks = [_]*?*[buffer_pool.BUFFER_SIZE]u8{ &self.pending_fallback, &self.decoded_fallback, &self.tx_fallback };
+        for (handles, fallbacks) |hp, fp| {
+            self.releaseSlot(hp, fp);
+        }
+        self.pending_off = 0;
+        self.pending_len = 0;
+        self.decoded_off = 0;
+        self.decoded_len = 0;
+        self.tx_off = 0;
+        self.tx_len = 0;
+        self.tx_src_len = 0;
         if (self.xhttp_prev_uplink_fd != sys.invalid_fd) {
             sys.closeSocket(self.xhttp_prev_uplink_fd);
             self.xhttp_prev_uplink_fd = sys.invalid_fd;
@@ -2745,34 +3019,45 @@ pub const VlessOutboundConn = struct {
         return data[i..];
     }
 
+    fn resetPendingIfDrained(self: *VlessOutboundConn) void {
+        if (self.pending_off == self.pending_len) {
+            self.pending_off = 0;
+            self.pending_len = 0;
+            self.releaseSlot(&self.pending_handle, &self.pending_fallback);
+        }
+    }
+
     pub fn read(self: *VlessOutboundConn, pool: ?*SecurityPool, out: []u8) !security.ReadStep {
         const p: *SecurityPool = if (self.sec == .tls or self.sec == .reality) pool.? else undefined;
         if (self.decoded_off < self.decoded_len) {
+            const dec = self.getSlotSlice(self.decoded_handle, self.decoded_fallback).?;
             const avail = self.decoded_len - self.decoded_off;
             const take = @min(out.len, avail);
-            @memcpy(out[0..take], self.decoded_buf[self.decoded_off .. self.decoded_off + take]);
-            self.decoded_off += take;
+            @memcpy(out[0..take], dec[self.decoded_off .. self.decoded_off + take]);
+            self.decoded_off += @intCast(take);
             if (self.decoded_off == self.decoded_len) {
                 self.decoded_off = 0;
                 self.decoded_len = 0;
+                self.releaseSlot(&self.decoded_handle, &self.decoded_fallback);
             }
             return .{ .data = take };
         }
 
         if (!self.framing.isFramed()) {
             while (self.pending_off < self.pending_len) {
+                const pend = self.getSlotSlice(self.pending_handle, self.pending_fallback).?;
                 const avail = self.pending_len - self.pending_off;
                 const take = @min(out.len, avail);
-                const raw = self.pending_buf[self.pending_off .. self.pending_off + take];
-                self.pending_off += take;
-                if (self.pending_off == self.pending_len) {
-                    self.pending_off = 0;
-                    self.pending_len = 0;
-                }
+                const raw = pend[self.pending_off .. self.pending_off + take];
                 const payload = try self.stripVlessRespHeader(raw);
-                if (payload.len > 0) {
-                    @memcpy(out[0..payload.len], payload);
-                    return .{ .data = payload.len };
+                const plen = payload.len;
+                if (plen > 0) {
+                    @memcpy(out[0..plen], payload);
+                }
+                self.pending_off += @intCast(take);
+                self.resetPendingIfDrained();
+                if (plen > 0) {
+                    return .{ .data = plen };
                 }
             }
             while (true) {
@@ -2799,81 +3084,76 @@ pub const VlessOutboundConn = struct {
 
         while (true) {
             if (self.pending_off < self.pending_len) {
+                const pend = self.getSlotSlice(self.pending_handle, self.pending_fallback).?;
                 var pong_buf: [ws_mod.MAX_HEADER_LEN + ws_mod.MAX_CONTROL_PAYLOAD]u8 = undefined;
-                switch (self.framing.decodeRead(self.pending_buf[self.pending_off..self.pending_len], &pong_buf)) {
+                switch (self.framing.decodeRead(pend[self.pending_off..self.pending_len], &pong_buf)) {
                     .need_more => |c| {
-                        self.pending_off += c;
+                        self.pending_off += @intCast(c);
                         if (self.pending_off < self.pending_len) {
                             const rem = self.pending_len - self.pending_off;
-                            std.mem.copyForwards(u8, self.pending_buf[0..rem], self.pending_buf[self.pending_off..self.pending_len]);
+                            std.mem.copyForwards(u8, pend[0..rem], pend[self.pending_off..self.pending_len]);
                             self.pending_off = 0;
-                            self.pending_len = rem;
+                            self.pending_len = @intCast(rem);
                         } else {
                             self.pending_off = 0;
                             self.pending_len = 0;
                         }
-                        if (self.pending_len == self.pending_buf.len) return error.InvalidWsFrame;
-                        const rr = try self.sec.read(p, self.fd, self.pending_buf[self.pending_len..]);
-                        switch (rr) {
-                            .data => |n| self.pending_len += n,
-                            .eof => return .eof,
-                            .want_read => return .want_read,
-                            .want_write => return .want_write,
-                        }
+                        if (self.pending_len == pend.len) return error.InvalidWsFrame;
                     },
                     .pong_ignored => |c| {
-                        self.pending_off += c;
-                        if (self.pending_off == self.pending_len) {
-                            self.pending_off = 0;
-                            self.pending_len = 0;
-                        }
+                        self.pending_off += @intCast(c);
+                        self.resetPendingIfDrained();
+                        continue;
                     },
                     .send_pong => |pong| {
-                        self.pending_off += pong.consumed;
-                        if (self.pending_off == self.pending_len) {
-                            self.pending_off = 0;
-                            self.pending_len = 0;
-                        }
+                        self.pending_off += @intCast(pong.consumed);
+                        self.resetPendingIfDrained();
                         _ = self.sec.write(p, self.fd, pong.frame) catch {};
+                        continue;
                     },
                     .close => |c| {
-                        self.pending_off += c;
+                        self.pending_off += @intCast(c);
+                        self.resetPendingIfDrained();
                         return .eof;
                     },
                     .err => return error.InvalidWsFrame,
                     .data => |d| {
-                        self.pending_off += d.consumed;
-                        if (self.pending_off == self.pending_len) {
-                            self.pending_off = 0;
-                            self.pending_len = 0;
-                        }
                         const payload = try self.stripVlessRespHeader(d.payload);
+                        self.pending_off += @intCast(d.consumed);
                         if (payload.len > 0) {
                             if (payload.len <= out.len) {
                                 @memcpy(out[0..payload.len], payload);
+                                self.resetPendingIfDrained();
                                 return .{ .data = payload.len };
                             }
                             @memcpy(out, payload[0..out.len]);
                             const rem = payload.len - out.len;
-                            @memcpy(self.decoded_buf[0..rem], payload[out.len..]);
+                            const dec = try self.ensureSlotSlice(&self.decoded_handle, &self.decoded_fallback);
+                            @memcpy(dec[0..rem], payload[out.len..]);
                             self.decoded_off = 0;
-                            self.decoded_len = rem;
+                            self.decoded_len = @intCast(rem);
+                            self.resetPendingIfDrained();
                             return .{ .data = out.len };
                         }
+                        self.resetPendingIfDrained();
+                        continue;
                     },
                 }
-                continue;
             }
 
-            const rr = try self.sec.read(p, self.fd, &self.pending_buf);
+            const pend = try self.ensureSlotSlice(&self.pending_handle, &self.pending_fallback);
+            const rr = try self.sec.read(p, self.fd, pend[self.pending_len..]);
             switch (rr) {
-                .data => |n| {
-                    self.pending_off = 0;
-                    self.pending_len = n;
+                .data => |n| self.pending_len += @intCast(n),
+                .eof, .want_read, .want_write => {
+                    self.resetPendingIfDrained();
+                    return switch (rr) {
+                        .eof => .eof,
+                        .want_read => .want_read,
+                        .want_write => .want_write,
+                        .data => unreachable,
+                    };
                 },
-                .eof => return .eof,
-                .want_read => return .want_read,
-                .want_write => return .want_write,
             }
         }
     }
@@ -2900,22 +3180,24 @@ pub const VlessOutboundConn = struct {
         if (data.len == 0) return .{ .written = 0 };
 
         if (self.tx_off == self.tx_len) {
-            const chunk_len = @min(data.len, 16384);
-            const framed = try self.framing.encodeWrite(data[0..chunk_len], &self.tx_buf);
-            if (framed.ptr != &self.tx_buf) {
-                @memcpy(self.tx_buf[0..framed.len], framed);
+            const chunk_len = @min(data.len, MAX_FRAMED_WRITE_CHUNK);
+            const tx = try self.ensureSlotSlice(&self.tx_handle, &self.tx_fallback);
+            const framed = try self.framing.encodeWrite(data[0..chunk_len], tx);
+            if (framed.ptr != tx.ptr) {
+                @memcpy(tx[0..framed.len], framed);
             }
-            self.tx_len = framed.len;
+            self.tx_len = @intCast(framed.len);
             self.tx_off = 0;
-            self.tx_src_len = chunk_len;
+            self.tx_src_len = @intCast(chunk_len);
         }
 
+        const tx = self.getSlotSlice(self.tx_handle, self.tx_fallback).?;
         while (self.tx_off < self.tx_len) {
-            const wr = try self.sec.write(p, self.fd, self.tx_buf[self.tx_off..self.tx_len]);
+            const wr = try self.sec.write(p, self.fd, tx[self.tx_off..self.tx_len]);
             switch (wr) {
                 .written => |n| {
                     if (n == 0) return error.BrokenPipe;
-                    self.tx_off += n;
+                    self.tx_off += @intCast(n);
                 },
                 .want_read => return .want_read,
                 .want_write => return .want_write,
@@ -2926,6 +3208,7 @@ pub const VlessOutboundConn = struct {
         self.tx_off = 0;
         self.tx_len = 0;
         self.tx_src_len = 0;
+        self.releaseSlot(&self.tx_handle, &self.tx_fallback);
         return .{ .written = consumed };
     }
 
@@ -3100,13 +3383,14 @@ pub const VlessOutboundConn = struct {
         poller: *poller_mod.Poller,
         token: poller_mod.EventToken,
     ) !void {
+        const hs_entry = self.getHandshake() orelse return error.InvalidState;
         const p: *SecurityPool = if (self.sec == .tls or self.sec == .reality) pool.? else undefined;
-        while (self.hs_off < self.hs_len) {
-            const wr = try self.sec.write(p, self.fd, self.hs_buf[self.hs_off..self.hs_len]);
+        while (hs_entry.hs_off < hs_entry.hs_len) {
+            const wr = try self.sec.write(p, self.fd, hs_entry.hs_buf[hs_entry.hs_off..hs_entry.hs_len]);
             switch (wr) {
                 .written => |n| {
                     if (n == 0) return error.BrokenPipe;
-                    self.hs_off += n;
+                    hs_entry.hs_off += @intCast(n);
                 },
                 .want_write => {
                     try self.setInterest(poller, token, .{ .read = false, .write = true });
@@ -3128,22 +3412,24 @@ pub const VlessOutboundConn = struct {
         poller: *poller_mod.Poller,
         token: poller_mod.EventToken,
     ) !void {
+        const hs_entry = self.getHandshake() orelse return error.InvalidState;
         const p: *SecurityPool = if (self.sec == .tls or self.sec == .reality) pool.? else undefined;
         var buf: [2048]u8 = undefined;
         while (true) {
             const rr = try self.sec.read(p, self.fd, &buf);
             switch (rr) {
                 .data => |n| {
-                    switch (self.framing.feedHandshake(buf[0..n], self.transport_opts, &.{}, null)) {
+                    switch (self.framing.feedHandshakeWith(&hs_entry.transport_hs, buf[0..n], self.transport_opts, &.{}, null)) {
                         .need_more => continue,
                         .err => return error.TransportHandshakeFailed,
                         .reject => return error.TransportHandshakeFailed,
                         .done => |d| {
                             const leftover = buf[d.consumed..n];
                             if (leftover.len > 0) {
-                                @memcpy(self.pending_buf[0..leftover.len], leftover);
+                                const pend = try self.ensureSlotSlice(&self.pending_handle, &self.pending_fallback);
+                                @memcpy(pend[0..leftover.len], leftover);
                                 self.pending_off = 0;
-                                self.pending_len = leftover.len;
+                                self.pending_len = @intCast(leftover.len);
                             }
                             self.state = .sending_req;
                             try self.driveSendReq(pool, poller, token);
@@ -3170,22 +3456,24 @@ pub const VlessOutboundConn = struct {
         poller: *poller_mod.Poller,
         token: poller_mod.EventToken,
     ) !void {
+        const hs_entry = self.getHandshake() orelse return error.InvalidState;
         if (self.xhttp_packet_up) {
-            if (self.req_off < self.req_len) {
-                try self.sendPacketUpUplink(self.req_buf[self.req_off..self.req_len]);
-                self.req_off = self.req_len;
+            if (hs_entry.req_off < hs_entry.req_len) {
+                try self.sendPacketUpUplink(hs_entry.req_buf[hs_entry.req_off..hs_entry.req_len]);
+                hs_entry.req_off = hs_entry.req_len;
             }
+            self.releaseHandshake();
             self.state = .ready;
             try self.setInterest(poller, token, .{ .read = true, .write = false });
             return;
         }
         const p: *SecurityPool = if (self.sec == .tls or self.sec == .reality) pool.? else undefined;
-        while (self.req_off < self.req_len) {
-            const wr = try self.sec.write(p, self.fd, self.req_buf[self.req_off..self.req_len]);
+        while (hs_entry.req_off < hs_entry.req_len) {
+            const wr = try self.sec.write(p, self.fd, hs_entry.req_buf[hs_entry.req_off..hs_entry.req_len]);
             switch (wr) {
                 .written => |n| {
                     if (n == 0) return error.BrokenPipe;
-                    self.req_off += n;
+                    hs_entry.req_off += @intCast(n);
                 },
                 .want_write => {
                     try self.setInterest(poller, token, .{ .read = false, .write = true });
@@ -3199,6 +3487,7 @@ pub const VlessOutboundConn = struct {
         }
         // Transition immediately to .ready so client data can be forwarded without blocking
         // on the lazy VLESS response header [0x00, 0x00].
+        self.releaseHandshake();
         self.state = .ready;
         try self.setInterest(poller, token, .{ .read = true, .write = false });
     }
@@ -3310,6 +3599,10 @@ pub const VlessOutboundConn = struct {
     }
 };
 
+comptime {
+    std.debug.assert(@sizeOf(VlessOutboundConn) <= 2048);
+}
+
 /// L4 TCP listener forwarding accepted connections through a VLESS outbound server.
 pub const VlessForwardServer = struct {
     allocator: std.mem.Allocator,
@@ -3317,6 +3610,7 @@ pub const VlessForwardServer = struct {
     target: address.Endpoint,
     opts: VlessOutboundOptions,
     sec_pool: ?SecurityPool,
+    outbound_hs_pool: OutboundHandshakePool,
     conns: []VlessOutboundConn,
     gens: []u24,
     active_flags: []bool,
@@ -3339,9 +3633,13 @@ pub const VlessForwardServer = struct {
 
         var sec_pool: ?SecurityPool = null;
         if (opts.tls.enabled or opts.reality.enabled) {
-            sec_pool = try SecurityPool.initFromBudgets(allocator, cfg.budgets);
+            const sec_mode: security_pool.PoolMode = if (opts.reality.enabled) .reality_only else .tls_only;
+            sec_pool = try SecurityPool.initFromBudgetsWithMode(allocator, cfg.budgets, sec_mode);
         }
         errdefer if (sec_pool) |*p| p.deinit();
+
+        var outbound_hs_pool = try OutboundHandshakePool.init(allocator, cfg.budgets.handshakes);
+        errdefer outbound_hs_pool.deinit(allocator);
 
         const cap: usize = cfg.budgets.tcp_sessions;
         const conns = try allocator.alloc(VlessOutboundConn, cap);
@@ -3362,6 +3660,7 @@ pub const VlessForwardServer = struct {
             .target = target,
             .opts = opts,
             .sec_pool = sec_pool,
+            .outbound_hs_pool = outbound_hs_pool,
             .conns = conns,
             .gens = gens,
             .active_flags = active_flags,
@@ -3379,6 +3678,7 @@ pub const VlessForwardServer = struct {
         self.allocator.free(self.active_flags);
         self.allocator.free(self.gens);
         self.allocator.free(self.conns);
+        self.outbound_hs_pool.deinit(self.allocator);
         if (self.sec_pool) |*p| p.deinit();
         self.worker.deinit(self.allocator);
         self.* = undefined;
@@ -3413,7 +3713,7 @@ pub const VlessForwardServer = struct {
 
         const token: poller_mod.EventToken = .{ .kind = .udp_assoc, .role = .target, .gen = handle.gen, .slot = slot };
         const pool_ptr: ?*SecurityPool = if (self.sec_pool) |*p| p else null;
-        self.conns[slot].startConnect(pool_ptr, &w.poller, token, self.target, .tcp, self.opts) catch {
+        self.conns[slot].startConnectWithPools(pool_ptr, &w.pool, &self.outbound_hs_pool, &w.poller, token, self.target, .tcp, self.opts) catch {
             self.abortForward(w, slot, handle.gen);
             return;
         };
