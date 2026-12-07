@@ -4,6 +4,7 @@ const pool_mod = @import("pool.zig");
 const reality = @import("reality.zig");
 
 pub const SecurityPool = pool_mod.SecurityPool;
+pub const PoolMode = pool_mod.PoolMode;
 pub const TlsSlotHandle = pool_mod.TlsSlotHandle;
 pub const BioBackend = pool_mod.BioBackend;
 pub const BioContext = pool_mod.BioContext;
@@ -94,8 +95,8 @@ pub const SecurityLayer = union(enum) {
     pub fn initTlsClient(pool: *SecurityPool, opts: TlsClientOptions) SecurityError!SecurityLayer {
         if (!tls_enabled) return SecurityError.TlsDisabled;
 
-        const handle = try pool.acquire();
-        errdefer pool.release(handle) catch {};
+        const handle = try pool.acquireTls();
+        errdefer pool.releaseTls(handle) catch {};
 
         const slot = try pool.getSlot(handle);
         c.mbedtls_ssl_init(&slot.ssl);
@@ -182,8 +183,8 @@ pub const SecurityLayer = union(enum) {
     pub fn initTlsServer(pool: *SecurityPool, opts: TlsServerOptions) SecurityError!SecurityLayer {
         if (!tls_enabled) return SecurityError.TlsDisabled;
 
-        const handle = try pool.acquire();
-        errdefer pool.release(handle) catch {};
+        const handle = try pool.acquireTls();
+        errdefer pool.releaseTls(handle) catch {};
 
         const slot = try pool.getSlot(handle);
         c.mbedtls_ssl_init(&slot.ssl);
@@ -267,25 +268,25 @@ pub const SecurityLayer = union(enum) {
     }
 
     pub fn initRealityServer(pool: *SecurityPool, opts: RealityServerOptions) SecurityError!SecurityLayer {
-        const handle = try pool.acquire();
-        errdefer pool.release(handle) catch {};
+        const handle = try pool.acquireReality();
+        errdefer pool.releaseReality(handle) catch {};
 
-        const slot = try pool.getSlot(handle);
-        slot.bio = .{ .backend = opts.bio };
-        slot.reality = .{
+        const rs = try pool.getRealitySlot(handle);
+        rs.* = .{
             .session = .{ .server = reality.RealityServerSession.init(opts.config) },
+            .bio = .{ .backend = opts.bio },
         };
         return .{ .reality = handle };
     }
 
     pub fn initRealityClient(pool: *SecurityPool, opts: RealityClientOptions) SecurityError!SecurityLayer {
-        const handle = try pool.acquire();
-        errdefer pool.release(handle) catch {};
+        const handle = try pool.acquireReality();
+        errdefer pool.releaseReality(handle) catch {};
 
-        const slot = try pool.getSlot(handle);
-        slot.bio = .{ .backend = opts.bio };
-        slot.reality = .{
+        const rs = try pool.getRealitySlot(handle);
+        rs.* = .{
             .session = .{ .client = reality.RealityClientSession.init(opts.config) },
+            .bio = .{ .backend = opts.bio },
         };
         return .{ .reality = handle };
     }
@@ -293,7 +294,8 @@ pub const SecurityLayer = union(enum) {
     pub fn deinit(self: SecurityLayer, pool: *SecurityPool) void {
         switch (self) {
             .plain, .bypass_direct => {},
-            .tls, .reality => |handle| pool.release(handle) catch {},
+            .tls => |handle| pool.releaseTls(handle) catch {},
+            .reality => |handle| pool.releaseReality(handle) catch {},
         }
     }
 
@@ -321,20 +323,16 @@ pub const SecurityLayer = union(enum) {
                 return SecurityError.HandshakeFailed;
             },
             .reality => |handle| {
-                const slot = try pool.getSlot(handle);
-                if (slot.handshake_done) return .complete;
-                const rs = &(slot.reality orelse return SecurityError.InvalidSlot);
+                const rs = try pool.getRealitySlot(handle);
+                if (rs.handshake_complete) return .complete;
 
                 if (rs.tx_off < rs.tx_len) {
-                    if (!try bioWriteAll(&slot.bio, rs.tx_buf[0..rs.tx_len], &rs.tx_off)) {
+                    if (!try bioWriteAll(&rs.bio, rs.tx_buf[0..rs.tx_len], &rs.tx_off)) {
                         return .want_write;
                     }
                     rs.tx_len = 0;
                     rs.tx_off = 0;
-                    if (rs.handshake_complete) {
-                        slot.handshake_done = true;
-                        return .complete;
-                    }
+                    if (rs.handshake_complete) return .complete;
                 }
 
                 const now_sec: u64 = @intCast(@max(0, sys.realtimeSec()));
@@ -351,14 +349,13 @@ pub const SecurityLayer = union(enum) {
                             switch (step) {
                                 .complete => {
                                     rs.handshake_complete = true;
-                                    slot.handshake_done = true;
                                     return .complete;
                                 },
                                 .fallback_to_dest => |initial| return .{ .fallback_to_dest = initial },
                                 .write_data => |n| {
                                     rs.tx_len = n;
                                     rs.tx_off = 0;
-                                    if (!try bioWriteAll(&slot.bio, rs.tx_buf[0..rs.tx_len], &rs.tx_off)) {
+                                    if (!try bioWriteAll(&rs.bio, rs.tx_buf[0..rs.tx_len], &rs.tx_off)) {
                                         return .want_write;
                                     }
                                     rs.tx_len = 0;
@@ -366,7 +363,7 @@ pub const SecurityLayer = union(enum) {
                                 },
                                 .need_more => {
                                     var tmp: [4096]u8 = undefined;
-                                    switch (try bioReadSome(&slot.bio, &tmp)) {
+                                    switch (try bioReadSome(&rs.bio, &tmp)) {
                                         .want_read => return .want_read,
                                         .eof => return SecurityError.HandshakeFailed,
                                         .data => |n| _ = srv.feed(tmp[0..n]) catch return SecurityError.HandshakeFailed,
@@ -384,26 +381,24 @@ pub const SecurityLayer = union(enum) {
                             switch (step) {
                                 .complete => {
                                     rs.handshake_complete = true;
-                                    slot.handshake_done = true;
                                     return .complete;
                                 },
                                 .write_data => |n| {
                                     rs.tx_len = n;
                                     rs.tx_off = 0;
                                     if (cli.state == .established) rs.handshake_complete = true;
-                                    if (!try bioWriteAll(&slot.bio, rs.tx_buf[0..rs.tx_len], &rs.tx_off)) {
+                                    if (!try bioWriteAll(&rs.bio, rs.tx_buf[0..rs.tx_len], &rs.tx_off)) {
                                         return .want_write;
                                     }
                                     rs.tx_len = 0;
                                     rs.tx_off = 0;
                                     if (rs.handshake_complete) {
-                                        slot.handshake_done = true;
                                         return .complete;
                                     }
                                 },
                                 .need_more => {
                                     var tmp: [4096]u8 = undefined;
-                                    switch (try bioReadSome(&slot.bio, &tmp)) {
+                                    switch (try bioReadSome(&rs.bio, &tmp)) {
                                         .want_read => return .want_read,
                                         .eof => return SecurityError.HandshakeFailed,
                                         .data => |n| _ = cli.feed(tmp[0..n]) catch return SecurityError.HandshakeFailed,
@@ -444,11 +439,10 @@ pub const SecurityLayer = union(enum) {
                 return SecurityError.TlsWriteFailed;
             },
             .reality => |handle| {
-                const slot = try pool.getSlot(handle);
-                const rs = &(slot.reality orelse return SecurityError.InvalidSlot);
+                const rs = try pool.getRealitySlot(handle);
 
                 if (rs.tx_off < rs.tx_len) {
-                    const flushed = try realityWriteBioOrFd(&slot.bio, fd, rs.tx_buf[0..rs.tx_len], &rs.tx_off);
+                    const flushed = try realityWriteBioOrFd(&rs.bio, fd, rs.tx_buf[0..rs.tx_len], &rs.tx_off);
                     if (!flushed) return .want_write;
                     const prev_consumed = rs.tx_plain_consumed;
                     rs.tx_len = 0;
@@ -467,7 +461,7 @@ pub const SecurityLayer = union(enum) {
                 rs.tx_off = 0;
                 rs.tx_plain_consumed = enc.consumed;
 
-                const flushed = try realityWriteBioOrFd(&slot.bio, fd, rs.tx_buf[0..rs.tx_len], &rs.tx_off);
+                const flushed = try realityWriteBioOrFd(&rs.bio, fd, rs.tx_buf[0..rs.tx_len], &rs.tx_off);
                 if (!flushed) return .want_write;
 
                 rs.tx_len = 0;
@@ -502,8 +496,7 @@ pub const SecurityLayer = union(enum) {
                 return SecurityError.TlsReadFailed;
             },
             .reality => |handle| {
-                const slot = try pool.getSlot(handle);
-                const rs = &(slot.reality orelse return SecurityError.InvalidSlot);
+                const rs = try pool.getRealitySlot(handle);
 
                 if (!rs.drained_hs_recv) {
                     rs.drained_hs_recv = true;
@@ -572,7 +565,7 @@ pub const SecurityLayer = union(enum) {
 
                     if (rs.rx_len == rs.rx_buf.len) return SecurityError.TlsReadFailed;
 
-                    switch (try realityReadBioOrFd(&slot.bio, fd, rs.rx_buf[rs.rx_len..])) {
+                    switch (try realityReadBioOrFd(&rs.bio, fd, rs.rx_buf[rs.rx_len..])) {
                         .want_read => return .want_read,
                         .eof => {
                             rs.rx_eof = true;
@@ -608,11 +601,10 @@ pub const SecurityLayer = union(enum) {
                 return .closed;
             },
             .reality => |handle| {
-                const slot = try pool.getSlot(handle);
-                const rs = &(slot.reality orelse return SecurityError.InvalidSlot);
-                if (!slot.close_started) {
-                    slot.close_started = true;
-                    slot.close_deadline_ms = now_ms + CLOSE_NOTIFY_TIMEOUT_MS;
+                const rs = try pool.getRealitySlot(handle);
+                if (!rs.close_started) {
+                    rs.close_started = true;
+                    rs.close_deadline_ms = now_ms + CLOSE_NOTIFY_TIMEOUT_MS;
                     if (rs.tx_len == 0) {
                         const n = switch (rs.session) {
                             .server => |*srv| srv.encryptCloseNotify(&rs.tx_buf) catch 0,
@@ -622,11 +614,11 @@ pub const SecurityLayer = union(enum) {
                         rs.tx_off = 0;
                     }
                 }
-                if (slot.close_deadline_ms) |deadline_ms| {
+                if (rs.close_deadline_ms) |deadline_ms| {
                     if (now_ms >= deadline_ms) return .timed_out;
                 }
                 if (rs.tx_off < rs.tx_len) {
-                    const flushed = bioWriteAll(&slot.bio, rs.tx_buf[0..rs.tx_len], &rs.tx_off) catch return .closed;
+                    const flushed = bioWriteAll(&rs.bio, rs.tx_buf[0..rs.tx_len], &rs.tx_off) catch return .closed;
                     if (!flushed) return .want_write;
                     rs.tx_len = 0;
                     rs.tx_off = 0;
