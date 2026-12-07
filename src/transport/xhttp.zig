@@ -387,37 +387,42 @@ pub const ClientFeedResult = union(enum) {
     err: Error,
 };
 
-pub const ClientParser = struct {
-    buf: [MAX_HTTP_HEADER_LEN]u8 = undefined,
-    len: usize = 0,
-    done: bool = false,
+pub fn ClientParserCap(comptime cap: usize) type {
+    return struct {
+        const Self = @This();
+        buf: [cap]u8 = undefined,
+        len: usize = 0,
+        done: bool = false,
 
-    pub fn init() ClientParser {
-        return .{};
-    }
+        pub fn init() Self {
+            return .{};
+        }
 
-    pub fn feed(self: *ClientParser, data: []const u8) ClientFeedResult {
-        if (self.done) return .{ .err = Error.InvalidState };
-        if (data.len == 0) return .need_more;
+        pub fn feed(self: *Self, data: []const u8) ClientFeedResult {
+            if (self.done) return .{ .err = Error.InvalidState };
+            if (data.len == 0) return .need_more;
 
-        const prev_len = self.len;
-        const copy_len = @min(data.len, MAX_HTTP_HEADER_LEN - prev_len);
-        @memcpy(self.buf[prev_len .. prev_len + copy_len], data[0..copy_len]);
-        self.len += copy_len;
+            const prev_len = self.len;
+            const copy_len = @min(data.len, cap - prev_len);
+            @memcpy(self.buf[prev_len .. prev_len + copy_len], data[0..copy_len]);
+            self.len += copy_len;
 
-        const search_start = if (prev_len >= 3) prev_len - 3 else 0;
-        const rel_end = std.mem.indexOf(u8, self.buf[search_start..self.len], "\r\n\r\n") orelse {
-            if (self.len >= MAX_HTTP_HEADER_LEN) return .{ .err = Error.MalformedHttp };
-            return .need_more;
-        };
+            const search_start = if (prev_len >= 3) prev_len - 3 else 0;
+            const rel_end = std.mem.indexOf(u8, self.buf[search_start..self.len], "\r\n\r\n") orelse {
+                if (self.len >= cap) return .{ .err = Error.MalformedHttp };
+                return .need_more;
+            };
 
-        const header_end = search_start + rel_end + 4;
-        const consumed = header_end - prev_len;
-        const info = validateClientResponse(self.buf[0..header_end], consumed) catch |e| return .{ .err = e };
-        self.done = true;
-        return .{ .done = info };
-    }
-};
+            const header_end = search_start + rel_end + 4;
+            const consumed = header_end - prev_len;
+            const info = validateClientResponse(self.buf[0..header_end], consumed) catch |e| return .{ .err = e };
+            self.done = true;
+            return .{ .done = info };
+        }
+    };
+}
+
+pub const ClientParser = ClientParserCap(MAX_HTTP_HEADER_LEN);
 
 fn validateClientResponse(raw: []const u8, consumed: usize) Error!ClientResponseInfo {
     const first_crlf = std.mem.indexOf(u8, raw, "\r\n") orelse return Error.MalformedHttp;
@@ -485,49 +490,54 @@ pub const ServerFeedResult = union(enum) {
     reject: u16,
 };
 
-pub const ServerParser = struct {
-    buf: [MAX_HTTP_HEADER_LEN]u8 = undefined,
-    len: usize = 0,
-    done: bool = false,
+pub fn ServerParserCap(comptime cap: usize) type {
+    return struct {
+        const Self = @This();
+        buf: [cap]u8 = undefined,
+        len: usize = 0,
+        done: bool = false,
 
-    pub fn init() ServerParser {
-        return .{};
-    }
-
-    pub fn feed(
-        self: *ServerParser,
-        data: []const u8,
-        expected_path: []const u8,
-        expected_host: ?[]const u8,
-        mode: Mode,
-    ) ServerFeedResult {
-        if (self.done) return .{ .reject = 400 };
-        if (data.len == 0) return .need_more;
-
-        const prev_len = self.len;
-        const copy_len = @min(data.len, MAX_HTTP_HEADER_LEN - prev_len);
-        @memcpy(self.buf[prev_len .. prev_len + copy_len], data[0..copy_len]);
-        self.len += copy_len;
-
-        const search_start = if (prev_len >= 3) prev_len - 3 else 0;
-        const rel_end = std.mem.indexOf(u8, self.buf[search_start..self.len], "\r\n\r\n") orelse {
-            if (self.len >= MAX_HTTP_HEADER_LEN) return .{ .reject = 400 };
-            return .need_more;
-        };
-
-        const header_end = search_start + rel_end + 4;
-        const consumed = header_end - prev_len;
-        var info = ServerRequestInfo{
-            .consumed = consumed,
-            .method = .post,
-        };
-        if (validateServerRequest(self.buf[0..header_end], expected_path, expected_host, mode, &info)) |status| {
-            return .{ .reject = status };
+        pub fn init() Self {
+            return .{};
         }
-        self.done = true;
-        return .{ .done = info };
-    }
-};
+
+        pub fn feed(
+            self: *Self,
+            data: []const u8,
+            expected_path: []const u8,
+            expected_host: ?[]const u8,
+            mode: Mode,
+        ) ServerFeedResult {
+            if (self.done) return .{ .reject = 400 };
+            if (data.len == 0) return .need_more;
+
+            const prev_len = self.len;
+            const copy_len = @min(data.len, cap - prev_len);
+            @memcpy(self.buf[prev_len .. prev_len + copy_len], data[0..copy_len]);
+            self.len += copy_len;
+
+            const search_start = if (prev_len >= 3) prev_len - 3 else 0;
+            const rel_end = std.mem.indexOf(u8, self.buf[search_start..self.len], "\r\n\r\n") orelse {
+                if (self.len >= cap) return .{ .reject = 400 };
+                return .need_more;
+            };
+
+            const header_end = search_start + rel_end + 4;
+            const consumed = header_end - prev_len;
+            var info = ServerRequestInfo{
+                .consumed = consumed,
+                .method = .post,
+            };
+            if (validateServerRequest(self.buf[0..header_end], expected_path, expected_host, mode, &info)) |status| {
+                return .{ .reject = status };
+            }
+            self.done = true;
+            return .{ .done = info };
+        }
+    };
+}
+
+pub const ServerParser = ServerParserCap(MAX_HTTP_HEADER_LEN);
 
 fn validateServerRequest(
     raw: []const u8,
@@ -791,85 +801,90 @@ pub const StreamDecodeResult = union(enum) {
 };
 
 /// Single-connection `stream-one` state machine fitting `TransportFraming`.
-pub const StreamOneState = struct {
-    role: Role,
-    handshake_done: bool = false,
-    decoder: ChunkDecoder = ChunkDecoder.init(),
-    parser: union {
-        client: ClientParser,
-        server: ServerParser,
-    },
+pub fn StreamOneStateCap(comptime cap: usize) type {
+    return struct {
+        const Self = @This();
+        role: Role,
+        handshake_done: bool = false,
+        decoder: ChunkDecoder = ChunkDecoder.init(),
+        parser: union {
+            client: ClientParserCap(cap),
+            server: ServerParserCap(cap),
+        },
 
-    pub fn init(role: Role) StreamOneState {
-        return .{
-            .role = role,
-            .parser = switch (role) {
-                .client => .{ .client = ClientParser.init() },
-                .server => .{ .server = ServerParser.init() },
-            },
-        };
-    }
-
-    pub fn isHandshakeDone(self: *const StreamOneState) bool {
-        return self.handshake_done;
-    }
-
-    pub fn buildClientHandshake(self: *const StreamOneState, opts: Options, out: []u8) Error![]const u8 {
-        if (self.role != .client or self.handshake_done) return Error.InvalidState;
-        return buildStreamOneRequest(out, opts);
-    }
-
-    pub fn feedHandshake(
-        self: *StreamOneState,
-        data: []const u8,
-        opts: Options,
-        resp_out: []u8,
-    ) HandshakeResult {
-        if (self.handshake_done) return .{ .err = Error.InvalidState };
-        switch (self.role) {
-            .client => switch (self.parser.client.feed(data)) {
-                .need_more => return .need_more,
-                .err => |e| return .{ .err = e },
-                .done => |info| {
-                    if (!info.chunked) return .{ .err = Error.MalformedHttp };
-                    self.handshake_done = true;
-                    return .{ .done = .{ .consumed = info.consumed, .response_len = 0 } };
+        pub fn init(role: Role) Self {
+            return .{
+                .role = role,
+                .parser = switch (role) {
+                    .client => .{ .client = ClientParserCap(cap).init() },
+                    .server => .{ .server = ServerParserCap(cap).init() },
                 },
-            },
-            .server => switch (self.parser.server.feed(data, opts.path, opts.host, .stream_one)) {
-                .need_more => return .need_more,
-                .reject => |st| {
-                    const r = rejectResponse(st);
-                    if (resp_out.len < r.len) return .{ .err = Error.BufferTooSmall };
-                    @memcpy(resp_out[0..r.len], r);
-                    return .{ .reject = .{ .status = st, .response_len = r.len } };
-                },
-                .done => |info| {
-                    const r = buildStreamResponse(resp_out, true) catch |e| return .{ .err = e };
-                    self.handshake_done = true;
-                    return .{ .done = .{ .consumed = info.consumed, .response_len = r.len } };
-                },
-            },
+            };
         }
-    }
 
-    pub fn encodeWrite(_: *const StreamOneState, payload: []const u8, out: []u8) Error![]const u8 {
-        return encodeChunk(out, payload);
-    }
+        pub fn isHandshakeDone(self: *const Self) bool {
+            return self.handshake_done;
+        }
 
-    pub fn encodeClose(_: *const StreamOneState, out: []u8) Error![]const u8 {
-        return encodeFinalChunk(out);
-    }
+        pub fn buildClientHandshake(self: *const Self, opts: Options, out: []u8) Error![]const u8 {
+            if (self.role != .client or self.handshake_done) return Error.InvalidState;
+            return buildStreamOneRequest(out, opts);
+        }
 
-    pub fn decodeRead(self: *StreamOneState, input: []u8) StreamDecodeResult {
-        return switch (self.decoder.feed(input)) {
-            .need_more => |c| .{ .need_more = c },
-            .data => |d| .{ .data = .{ .payload = d.payload, .consumed = d.consumed } },
-            .eof => |c| .{ .close = c },
-            .err => |e| .{ .err = e },
-        };
-    }
-};
+        pub fn feedHandshake(
+            self: *Self,
+            data: []const u8,
+            opts: Options,
+            resp_out: []u8,
+        ) HandshakeResult {
+            if (self.handshake_done) return .{ .err = Error.InvalidState };
+            switch (self.role) {
+                .client => switch (self.parser.client.feed(data)) {
+                    .need_more => return .need_more,
+                    .err => |e| return .{ .err = e },
+                    .done => |info| {
+                        if (!info.chunked) return .{ .err = Error.MalformedHttp };
+                        self.handshake_done = true;
+                        return .{ .done = .{ .consumed = info.consumed, .response_len = 0 } };
+                    },
+                },
+                .server => switch (self.parser.server.feed(data, opts.path, opts.host, .stream_one)) {
+                    .need_more => return .need_more,
+                    .reject => |st| {
+                        const r = rejectResponse(st);
+                        if (resp_out.len < r.len) return .{ .err = Error.BufferTooSmall };
+                        @memcpy(resp_out[0..r.len], r);
+                        return .{ .reject = .{ .status = st, .response_len = r.len } };
+                    },
+                    .done => |info| {
+                        const r = buildStreamResponse(resp_out, true) catch |e| return .{ .err = e };
+                        self.handshake_done = true;
+                        return .{ .done = .{ .consumed = info.consumed, .response_len = r.len } };
+                    },
+                },
+            }
+        }
+
+        pub fn encodeWrite(_: *const Self, payload: []const u8, out: []u8) Error![]const u8 {
+            return encodeChunk(out, payload);
+        }
+
+        pub fn encodeClose(_: *const Self, out: []u8) Error![]const u8 {
+            return encodeFinalChunk(out);
+        }
+
+        pub fn decodeRead(self: *Self, input: []u8) StreamDecodeResult {
+            return switch (self.decoder.feed(input)) {
+                .need_more => |c| .{ .need_more = c },
+                .data => |d| .{ .data = .{ .payload = d.payload, .consumed = d.consumed } },
+                .eof => |c| .{ .close = c },
+                .err => |e| .{ .err = e },
+            };
+        }
+    };
+}
+
+pub const StreamOneState = StreamOneStateCap(MAX_HTTP_HEADER_LEN);
 
 pub const SeqAcceptResult = union(enum) {
     in_order: struct {
